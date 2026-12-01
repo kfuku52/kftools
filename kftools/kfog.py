@@ -961,17 +961,25 @@ def _regime_parameter_rows(df):
     return param_rows, traits
 
 
-def _add_regime_parameters(out, param_rows, traits):
+def _add_regime_parameters(out, param_rows, traits, gamma_traits):
     dedup = param_rows.drop_duplicates(subset="param", keep="first")
-    for row in dedup.loc[:, ["param"] + traits].to_numpy():
-        out.update({f"{row[0]}_{trait}": value for trait, value in zip(traits, row[1:], strict=True)})
+    sources = {f"gamma_{trait}": f"computed gamma for trait {trait!r}" for trait in gamma_traits}
+    # Retain the existing key formatting even when pandas inferred a numeric
+    # parameter column. Use the original parameter for collision diagnostics.
+    rows = dedup.loc[:, ["param", *traits]].to_numpy()
+    for param, row in zip(dedup["param"], rows, strict=True):
+        for trait, value in zip(traits, row[1:], strict=True):
+            key = f"{row[0]}_{trait}"
+            source = f"parameter {param!r} with trait {trait!r}"
+            if key in sources:
+                raise ValueError(f"regime2tree output key {key!r} has two sources: {sources[key]} and {source}")
+            sources[key] = source
+            out[key] = value
 
 
 def _add_regime_gamma_values(out, traits):
     for trait in traits:
         alpha_key, sigma_key = f"alpha_{trait}", f"sigma2_{trait}"
-        if (alpha_key not in out) or (sigma_key not in out):
-            continue
         try:
             alpha_value = float(str(out[alpha_key]))
             sigma_value = float(str(out[sigma_key]))
@@ -993,6 +1001,7 @@ def regime2tree(file: PathInput) -> dict[str, object]:
     Required columns are param, regime, and traits; node_name is optional.
     Missing-regime rows supply global parameters. num_regime is max ID + 1,
     not the distinct-ID count; gamma is sigma2 / (2 * alpha) when available.
+    Input fields must produce unique output keys, including computed gamma keys.
     """
     file = coerce_path_argument(file, "file")
     try:
@@ -1010,9 +1019,9 @@ def regime2tree(file: PathInput) -> dict[str, object]:
     non_nan_regimes = df["regime"].dropna()
     out["num_regime"] = 0 if non_nan_regimes.empty else int(non_nan_regimes.max()) + 1
     param_rows, traits = _regime_parameter_rows(df)
-    _add_regime_parameters(out, param_rows, traits)
-    if {"alpha", "sigma2"} <= set(param_rows["param"]):
-        _add_regime_gamma_values(out, traits)
+    gamma_traits = traits if {"alpha", "sigma2"} <= set(param_rows["param"]) else []
+    _add_regime_parameters(out, param_rows, traits, gamma_traits)
+    _add_regime_gamma_values(out, gamma_traits)
     return out
 
 

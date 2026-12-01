@@ -96,7 +96,10 @@ Despite its name, `kfog.regime2tree(file)` returns a **dictionary**, not an ETE
 tree. It reads a tab-separated table with `param`, `regime`, and trait columns;
 an optional `node_name` column is excluded from traits. Rows with missing regime
 IDs supply global parameters under keys such as `alpha_leaf` and `sigma2_leaf`.
-Conflicting rows for the same parameter are rejected.
+Conflicting rows for the same parameter are rejected. Each parameter/trait pair
+must produce a unique output key. For example, `(a_b, c)` and `(a, b_c)` both
+produce `a_b_c` and raise `ValueError`. The same check applies when an input
+field would overwrite a computed `gamma_<trait>`.
 
 When both `alpha` and `sigma2` are present, it adds
 `gamma_<trait> = sigma2_<trait> / (2 * alpha_<trait>)`, requiring finite numeric

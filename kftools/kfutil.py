@@ -11,12 +11,21 @@ def add_dict_key_prefix(d: Mapping[object, ValueT], prefix: str) -> dict[str, Va
     """Return a new mapping with string keys ``f'{prefix}_{key}'``.
 
     The separator underscore is always included; values are not deep-copied.
+    Distinct input keys that produce the same string raise ValueError.
     """
     if not isinstance(d, Mapping):
         raise ValueError("d must be a mapping type (e.g., dict)")
     if not isinstance(prefix, str):
         raise ValueError("prefix must be a string")
-    return {f"{prefix}_{key}": value for key, value in d.items()}
+    original_keys: dict[str, object] = {}
+    for key in d:
+        output_key = f"{prefix}_{key}"
+        if output_key in original_keys:
+            raise ValueError(
+                f"Output key {output_key!r} would overwrite input key {original_keys[output_key]!r} with {key!r}"
+            )
+        original_keys[output_key] = key
+    return {output_key: d[key] for output_key, key in original_keys.items()}
 
 
 def rgb_to_hex(r: float, g: float, b: float) -> str:

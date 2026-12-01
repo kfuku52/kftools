@@ -637,6 +637,47 @@ def test_regime_table_without_regime_assignments(tmp_path):
     assert kfog.regime2tree(path)["num_regime"] == 0
 
 
+@pytest.mark.parametrize(
+    ("contents", "key", "sources"),
+    [
+        (
+            "param\tregime\tc\tb_c\na_b\t\t1\t2\na\t\t3\t1\n",
+            "a_b_c",
+            ["parameter 'a_b' with trait 'c'", "parameter 'a' with trait 'b_c'"],
+        ),
+        (
+            "param\tregime\tx\nalpha\t\t2\nsigma2\t\t4\ngamma\t\t1\n",
+            "gamma_x",
+            ["computed gamma for trait 'x'", "parameter 'gamma' with trait 'x'"],
+        ),
+        (
+            "param\tregime\ta_b\tb\nalpha\t\t2\t2\nsigma2\t\t4\t4\ngamma_a\t\t1\t1\n",
+            "gamma_a_b",
+            ["computed gamma for trait 'a_b'", "parameter 'gamma_a' with trait 'b'"],
+        ),
+    ],
+)
+def test_regime_summary_identifies_both_sources_of_colliding_keys(tmp_path, contents, key, sources):
+    path = tmp_path / "regimes.tsv"
+    path.write_text(contents)
+    with pytest.raises(ValueError) as error:
+        kfog.regime2tree(path)
+    assert f"output key {key!r}" in str(error.value)
+    assert all(source in str(error.value) for source in sources)
+
+
+def test_explicit_gamma_without_computation_accepts_duplicate_rows(tmp_path):
+    path = tmp_path / "regimes.tsv"
+    path.write_text("param\tregime\tx_y\ngamma\t\t7\ngamma\t\t7\nalpha\t\t2\n")
+    assert kfog.regime2tree(path) == {"num_regime": 0, "gamma_x_y": 7, "alpha_x_y": 2}
+
+
+def test_regime_summary_preserves_existing_numeric_parameter_key(tmp_path):
+    path = tmp_path / "regimes.tsv"
+    path.write_text("param\tregime\tx\n7\t\t2.5\n")
+    assert kfog.regime2tree(path) == {"num_regime": 0, "7.0_x": 2.5}
+
+
 @pytest.fixture
 def ou_files(tmp_path):
     regime = tmp_path / "regime.tsv"

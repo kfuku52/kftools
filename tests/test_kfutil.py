@@ -9,6 +9,12 @@ from kftools import kfutil
 
 
 class TestKFUtil(unittest.TestCase):
+    def test_prefix_rejects_distinct_keys_with_identical_text(self):
+        data = {1: "same", "1": "same"}
+        with self.assertRaisesRegex(ValueError, "Output key 'p_1'.*input key 1 with '1'"):
+            kfutil.add_dict_key_prefix(data, "p")
+        self.assertEqual(list(data), [1, "1"])
+
     def test_kfutil(self):
         self.assertEqual(kfutil.add_dict_key_prefix({"a": 1}, "p"), {"p_a": 1})
         self.assertEqual(kfutil.add_dict_key_prefix({1: 2}, "p"), {"p_1": 2})
