@@ -3,6 +3,8 @@ import os
 import stat
 import warnings
 from collections import Counter
+from fractions import Fraction
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -84,53 +86,25 @@ def load_phylo_tree(tree_source: TreeSource, parser: int = 1) -> ete4.PhyloTree:
 def get_tree_height(tree_file: TreeSource) -> float:
     """Return the maximum root-to-tip branch length in a phylogenetic tree."""
     tree = _load_tree_or_value_error(tree_file, parser=1, argument_name="tree_file")
-    leaves = list(tree.leaves())
-    if len(leaves) == 0:
-        return 0.0
-    max_root_to_tip_distance = 0.0
-    stack = [(tree, 0.0)]
-    while stack:
-        node, distance_from_root = stack.pop()
-        if node.is_leaf:
-            if distance_from_root > max_root_to_tip_distance:
-                max_root_to_tip_distance = distance_from_root
-            continue
-        for child in node.get_children():
-            child_dist = child.dist
-            if isinstance(child_dist, bool) or (not isinstance(child_dist, (int, float, np.integer, np.floating))):
-                raise ValueError("Tree branch lengths must be finite numeric values")
-            child_dist = float(child_dist)
-            if not np.isfinite(child_dist):
-                raise ValueError("Tree branch lengths must be finite numeric values")
-            if child_dist < 0:
-                raise ValueError("Tree branch lengths must be non-negative")
-            child_distance = distance_from_root + child_dist
-            if not np.isfinite(child_distance):
-                raise ValueError("Root-to-tip distances must be finite; branch length sum overflowed")
-            stack.append((child, child_distance))
-    return max_root_to_tip_distance
-
-
-def _descendant_leafsets(tree):
-    leafsets = {}
-    for node in tree.traverse(strategy="postorder"):
-        if node.is_leaf:
-            leafsets[node] = frozenset((node.name,))
-        else:
-            leafsets[node] = frozenset().union(*(leafsets[child] for child in node.children))
-    return leafsets
+    _, height, _, _ = _root_to_tip_extrema(tree)
+    return height
 
 
 def _display_clade_signatures(signatures):
     return [sorted(signature) for signature in sorted(signatures, key=lambda value: (len(value), sorted(value)))]
 
 
-def _internal_nodes_by_clade(tree, leafsets):
-    nodes_by_clade: dict[frozenset[str], list[Any]] = {}
-    for node in tree.traverse(strategy="postorder"):
+def _internal_nodes_by_clade(signatures):
+    nodes_by_clade: dict[int, list[Any]] = {}
+    # The signature dictionary is built in postorder, including at unary nodes.
+    for node, signature in signatures.items():
         if not node.is_leaf:
-            nodes_by_clade.setdefault(leafsets[node], []).append(node)
+            nodes_by_clade.setdefault(signature, []).append(node)
     return nodes_by_clade
+
+
+def _clade_differences(left, right):
+    return _display_clade_signatures([list(left[key][0].leaf_names()) for key in left.keys() - right.keys()])
 
 
 def transfer_internal_node_names(tree_to: TreeSource, tree_from: TreeSource) -> ete4.PhyloTree:
@@ -140,38 +114,24 @@ def transfer_internal_node_names(tree_to: TreeSource, tree_from: TreeSource) -> 
     rooted clade signatures.  Arbitrary internal node degrees are supported.
     """
     tree_to = copy_tree(_load_tree_or_value_error(tree_to, parser=1, argument_name="tree_to"))
-    tree_from = copy_tree(_load_tree_or_value_error(tree_from, parser=1, argument_name="tree_from"))
-    _validate_identical_tip_sets(tree_to, tree_from)
-    tree_to = add_numerical_node_labels(tree_to)
-    tree_from = add_numerical_node_labels(tree_from)
-    to_leafsets = _descendant_leafsets(tree_to)
-    from_leafsets = _descendant_leafsets(tree_from)
-    to_by_clade = _internal_nodes_by_clade(tree_to, to_leafsets)
-    from_by_clade = _internal_nodes_by_clade(tree_from, from_leafsets)
-    missing_clades = set(from_by_clade) - set(to_by_clade)
-    extra_clades = set(to_by_clade) - set(from_by_clade)
-    mismatch_clades = sorted(
-        (
-            clade
-            for clade in set(to_by_clade) & set(from_by_clade)
-            if len(to_by_clade[clade]) != len(from_by_clade[clade])
-        ),
-        key=lambda clade: (len(clade), sorted(clade)),
-    )
-    multiplicity_mismatches = [
-        {
-            "clade": sorted(clade),
-            "tree_to": len(to_by_clade[clade]),
-            "tree_from": len(from_by_clade[clade]),
-        }
-        for clade in mismatch_clades
+    tree_from = _load_tree_or_value_error(tree_from, parser=1, argument_name="tree_from")
+    leaf_names = _validate_identical_tip_sets(tree_to, tree_from)
+    leaf_bits = {name: 1 << i for i, name in enumerate(sorted(leaf_names))}
+    to_signatures = _clade_signatures(tree_to, leaf_bits)
+    _rank_branches(tree_to, to_signatures)
+    to_by_clade = _internal_nodes_by_clade(to_signatures)
+    from_by_clade = _internal_nodes_by_clade(_clade_signatures(tree_from, leaf_bits))
+    mismatches = [
+        {"clade": sorted(nodes[0].leaf_names()), "tree_to": len(nodes), "tree_from": len(from_by_clade[clade])}
+        for clade, nodes in to_by_clade.items()
+        if clade in from_by_clade and len(nodes) != len(from_by_clade[clade])
     ]
-    if missing_clades or extra_clades or multiplicity_mismatches:
+    if mismatches or to_by_clade.keys() != from_by_clade.keys():
         raise ValueError(
             "tree topologies are different; "
-            f"missing_in_tree_to={_display_clade_signatures(missing_clades)}, "
-            f"extra_in_tree_to={_display_clade_signatures(extra_clades)}, "
-            f"clade_multiplicity_mismatches={multiplicity_mismatches}"
+            f"missing_in_tree_to={_clade_differences(from_by_clade, to_by_clade)}, "
+            f"extra_in_tree_to={_clade_differences(to_by_clade, from_by_clade)}, "
+            f"clade_multiplicity_mismatches={mismatches}"
         )
     for clade, to_nodes in to_by_clade.items():
         for node_to, node_from in zip(to_nodes, from_by_clade[clade], strict=True):
@@ -212,114 +172,88 @@ def add_numerical_node_labels(tree: TreeSource) -> ete4.PhyloTree:
     A supplied tree is modified in place, overwriting existing branch IDs.
     """
     tree = _load_tree_or_value_error(tree, parser=1, argument_name="tree")
-    all_leaf_names = list(tree.leaf_names())
-    invalid_leaf_names = [
-        leaf_name for leaf_name in all_leaf_names if (not isinstance(leaf_name, str)) or (leaf_name.strip() == "")
-    ]
-    if len(invalid_leaf_names) > 0:
-        raise ValueError("Tree leaf names must be non-empty strings for CSUBST-compatible branch_id assignment")
-    leaf_name_counts = Counter(all_leaf_names)
-    duplicate_leaf_names = sorted([leaf_name for leaf_name, count in leaf_name_counts.items() if count > 1])
-    if len(duplicate_leaf_names) > 0:
-        raise ValueError(
-            f"Tree leaf names must be unique for CSUBST-compatible branch_id assignment: {duplicate_leaf_names}"
-        )
-    all_leaf_names = sorted(all_leaf_names)
-    leaf_branch_ids = {leaf_name: (1 << i) for i, leaf_name in enumerate(all_leaf_names)}
-    nodes = list(tree.traverse())
-    signature_by_node = {}
-    for node in tree.traverse(strategy="postorder"):
-        if node.is_leaf:
-            signature_by_node[node] = leaf_branch_ids[node.name]
-        else:
-            signature_by_node[node] = sum(signature_by_node[child] for child in node.children)
-    clade_signatures = [signature_by_node[node] for node in nodes]
-    sorted_node_indices = sorted(range(len(nodes)), key=lambda idx: clade_signatures[idx])
-    rank_by_node_index = {node_index: rank for rank, node_index in enumerate(sorted_node_indices)}
-    for node_index, node in enumerate(nodes):
-        node.branch_id = rank_by_node_index[node_index]
+    leaf_names = _unique_leaf_names(tree, "Tree")
+    leaf_bits = {name: 1 << i for i, name in enumerate(sorted(leaf_names))}
+    _rank_branches(tree, _clade_signatures(tree, leaf_bits))
     return tree
 
 
-def _validate_transfer_root_leaf_names(leaf_names, tree_name):
-    invalid_leaf_names = [
-        leaf_name for leaf_name in leaf_names if (not isinstance(leaf_name, str)) or (leaf_name.strip() == "")
-    ]
-    if len(invalid_leaf_names) > 0:
-        raise ValueError(f"{tree_name} leaf names must be non-empty strings for transfer_root")
-    leaf_name_counts = Counter(leaf_names)
-    duplicate_leaf_names = sorted([leaf_name for leaf_name, count in leaf_name_counts.items() if count > 1])
-    if len(duplicate_leaf_names) > 0:
-        raise ValueError(f"{tree_name} leaf names must be unique for transfer_root: {duplicate_leaf_names}")
+def _clade_signatures(tree, leaf_bits):
+    signatures: dict[ete4.PhyloTree, int] = {}
+    for node in tree.traverse(strategy="postorder"):
+        signatures[node] = leaf_bits[node.name] if node.is_leaf else sum(signatures[child] for child in node.children)
+    return signatures
 
 
-def _resolve_clade_node(tree, clade_leafset):
-    clade_leaf_names = sorted(clade_leafset)
-    if len(clade_leaf_names) == 1:
-        return next((leaf for leaf in tree.leaves() if leaf.name == clade_leaf_names[0]), None)
-    try:
-        clade_node = tree.common_ancestor(clade_leaf_names)
-    except Exception:
-        return None
-    return clade_node if set(clade_node.leaf_names()) == clade_leafset else None
+def _rank_branches(tree, signatures):
+    # Stable sorting retains traversal order for repeated signatures at unary nodes.
+    for rank, node in enumerate(sorted(tree.traverse(), key=signatures.__getitem__)):
+        node.branch_id = rank
+
+
+def _unique_leaf_names(tree, tree_name):
+    counts = Counter(tree.leaf_names())
+    if any(not isinstance(name, str) or not name.strip() for name in counts):
+        raise ValueError(f"{tree_name} leaf names must be non-empty strings")
+    duplicates = sorted(name for name, count in counts.items() if count > 1)
+    if duplicates:
+        raise ValueError(f"{tree_name} leaf names must be unique: {duplicates}")
+    return counts.keys()
 
 
 def _validate_identical_tip_sets(tree_to, tree_from):
-    leaf_names_to_list = list(tree_to.leaf_names())
-    leaf_names_from_list = list(tree_from.leaf_names())
-    _validate_transfer_root_leaf_names(leaf_names_to_list, "tree_to")
-    _validate_transfer_root_leaf_names(leaf_names_from_list, "tree_from")
-    leaf_names_to = set(leaf_names_to_list)
-    leaf_names_from = set(leaf_names_from_list)
+    leaf_names_to = _unique_leaf_names(tree_to, "tree_to")
+    leaf_names_from = _unique_leaf_names(tree_from, "tree_from")
     if leaf_names_to != leaf_names_from:
         raise ValueError(
             "tree_to and tree_from must have identical tips. "
             f"missing_in_tree_to={sorted(leaf_names_from - leaf_names_to)}, "
             f"extra_in_tree_to={sorted(leaf_names_to - leaf_names_from)}"
         )
+    return leaf_names_to
 
 
-def _choose_outgroup_split(tree_to, split_leafsets):
-    valid_indices = [
-        idx for idx, leafset in enumerate(split_leafsets) if _resolve_clade_node(tree_to, leafset) is not None
-    ]
-    if len(valid_indices) == 0:
-        split_display = [sorted(leafset) for leafset in split_leafsets]
-        raise ValueError(
-            f"Failed to transfer root because tree_to does not contain the root split from tree_from: {split_display}"
-        )
-    if len(valid_indices) == 1:
-        return valid_indices[0]
-    return 0 if len(split_leafsets[0]) <= len(split_leafsets[1]) else 1
+def _reroot_to_split(tree, split_leafsets, verbose):
+    leaves = {leaf.name: leaf for leaf in tree.leaves()}
+    for leafset in sorted(split_leafsets, key=len):
+        members = [leaves[name] for name in leafset]
+        node = members[0] if len(members) == 1 else tree.common_ancestor(members)
+        if frozenset(node.leaf_names()) != leafset:
+            continue
+        if verbose:
+            logger.info("outgroups: %s", sorted(leafset))
+        if node.up is not tree or len(tree.children) != 2:
+            _set_transfer_outgroup(tree, node)
+        return
+    raise ValueError(
+        f"tree_to does not contain the root split from tree_from: {_display_clade_signatures(split_leafsets)}"
+    )
 
 
-def _root_partition(tree, leafsets=None):
-    leafsets = _descendant_leafsets(tree) if leafsets is None else leafsets
-    return frozenset(leafsets[child] for child in tree.children)
-
-
-def _incident_partition(node, leafsets, all_leaves):
-    components = [leafsets[child] for child in node.children]
-    if not node.is_root:
-        parent_side = all_leaves - leafsets[node]
-        if parent_side:
-            components.append(parent_side)
-    return frozenset(components)
+def _root_partition(tree):
+    return frozenset(frozenset(child.leaf_names()) for child in tree.children)
 
 
 def _find_root_vertex(tree, expected_partition):
-    leafsets = _descendant_leafsets(tree)
-    all_leaves = leafsets[tree]
-    candidates = [
-        node for node in tree.traverse() if _incident_partition(node, leafsets, all_leaves) == expected_partition
-    ]
-    if len(candidates) != 1:
-        partition_display = _display_clade_signatures(expected_partition)
+    # Paths between leaves in three distinct incident components meet at the
+    # requested vertex. Of the three pairwise LCAs, the deepest is that vertex.
+    leaves = {leaf.name: leaf for leaf in tree.leaves()}
+    a, b, c = (leaves[next(iter(group))] for group in islice(expected_partition, 3))
+    ab = tree.common_ancestor([a, b])
+    ac = tree.common_ancestor([a, c])
+    bc = tree.common_ancestor([b, c])
+    vertex = bc if ab is ac else ac if ab is bc else ab
+
+    components = {frozenset(child.leaf_names()) for child in vertex.children}
+    parent_side = leaves.keys() - frozenset().union(*components)
+    if parent_side:
+        components.add(frozenset(parent_side))
+    if components != expected_partition:
         raise ValueError(
-            "Failed to transfer multifurcating root because tree_to does not contain a unique vertex "
-            f"with root partition: {partition_display}; candidates={len(candidates)}"
+            "tree_to does not contain a unique vertex with root partition: "
+            f"{_display_clade_signatures(expected_partition)}"
         )
-    return candidates[0]
+    return vertex
 
 
 def _validated_branch_distance(distance, error_prefix, allow_none=False):
@@ -336,33 +270,26 @@ def _validated_branch_distance(distance, error_prefix, allow_none=False):
     return distance
 
 
-def _reroot_to_split(tree_to, split_leafsets, outgroup_idx, verbose):
-    outgroups = sorted(split_leafsets[outgroup_idx])
-    ingroups = sorted(split_leafsets[1 - outgroup_idx])
-    root_dist = _validated_branch_distance(tree_to.dist, "tree_to root branch length", allow_none=True)
-    if root_dist != 0.0:
-        tree_to.dist = 0.0
-    if verbose:
-        logger.info("outgroups: %s", outgroups)
-    tree_to.set_outgroup(ingroups[0])
-    outgroup_ancestor = _resolve_clade_node(tree_to, set(outgroups))
-    if outgroup_ancestor is None:
-        raise ValueError(
-            "Failed to transfer root because tree_to does not preserve the outgroup clade after rerooting."
-        )
-    tree_to.set_outgroup(outgroup_ancestor)
+def _set_transfer_outgroup(tree, node):
+    length = _validated_branch_distance(node.dist, "tree_to branch lengths")
+    # ETE joins the previous binary root's edges, treating an absent length as zero.
+    if len(tree.children) == 2:
+        lengths = _validated_subroot_distances(tree.children, "tree_to")
+        if not np.isfinite(sum(lengths)):
+            raise ValueError("Joined root edge exceeds the finite range")
+    try:
+        tree.set_outgroup(node, dist=length / 2)
+    except (AssertionError, ValueError) as exc:
+        raise ValueError(f"Failed to reroot tree_to at the requested edge: {exc}") from exc
 
 
 def _reroot_to_vertex(tree_to, expected_partition, verbose):
-    root_dist = _validated_branch_distance(tree_to.dist, "tree_to root branch length", allow_none=True)
-    if root_dist != 0.0:
-        tree_to.dist = 0.0
     root_vertex = _find_root_vertex(tree_to, expected_partition)
     if verbose:
         logger.info("multifurcating root partition: %s", _display_clade_signatures(expected_partition))
     if not root_vertex.is_root:
         try:
-            tree_to.set_outgroup(root_vertex)
+            _set_transfer_outgroup(tree_to, root_vertex)
             tree_to.unroot()
         except (AssertionError, ValueError) as exc:
             raise ValueError("Failed to reroot tree_to at the multifurcating root vertex") from exc
@@ -377,8 +304,9 @@ def _validated_subroot_distances(nodes, tree_name):
 def _transfer_subroot_distances(subroot_to, subroot_from):
     distances_to = _validated_subroot_distances(subroot_to, "tree_to")
     distances_from = _validated_subroot_distances(subroot_from, "tree_from")
-    total_to = sum(distances_to)
-    total_from = sum(distances_from)
+    # Two finite branches can exceed the float range when added. Round only the final lengths.
+    total_to = sum(map(Fraction, distances_to))
+    total_from = sum(map(Fraction, distances_from))
     if total_from <= 0:
         return
     dist_by_leafset = {
@@ -390,7 +318,10 @@ def _transfer_subroot_distances(subroot_to, subroot_from):
             raise ValueError(
                 "Failed to transfer root because rerooted split in tree_to did not match tree_from root split."
             )
-        node_to.dist = (node_from_dist / total_from) * total_to
+        try:
+            node_to.dist = float(Fraction(node_from_dist) * total_to / total_from)
+        except OverflowError as exc:
+            raise ValueError("Redistributed root child branch length exceeds the finite range") from exc
 
 
 def transfer_root(tree_to: TreeSource, tree_from: TreeSource, verbose: bool = False) -> ete4.PhyloTree:
@@ -410,10 +341,11 @@ def transfer_root(tree_to: TreeSource, tree_from: TreeSource, verbose: bool = Fa
     if len(from_children) < 2:
         raise ValueError(f"tree_from root must contain at least 2 children, got {len(from_children)}")
 
+    if _validated_branch_distance(tree_to.dist, "tree_to root branch length", allow_none=True):
+        tree_to.dist = 0.0
     split_leafsets = [frozenset(node.leaf_names()) for node in from_children]
     if len(from_children) == 2:
-        outgroup_idx = _choose_outgroup_split(tree_to, split_leafsets)
-        _reroot_to_split(tree_to, split_leafsets, outgroup_idx, verbose)
+        _reroot_to_split(tree_to, split_leafsets, verbose)
     else:
         _reroot_to_vertex(tree_to, frozenset(split_leafsets), verbose)
 
@@ -429,11 +361,8 @@ def transfer_root(tree_to: TreeSource, tree_from: TreeSource, verbose: bool = Fa
         _validated_subroot_distances(subroot_to, "tree_to")
         _validated_subroot_distances(from_children, "tree_from")
 
-    for n_to in tree_to.traverse():
-        if not n_to.name:
-            n_to.name = tree_to.name or "Root"
-            tree_to.name = "Root"
-            break
+    if not tree_to.name:
+        tree_to.name = "Root"
     return tree_to
 
 
@@ -470,11 +399,6 @@ def _root_to_tip_extrema(tree):
                 if not np.isfinite(child_distance):
                     raise ValueError("Root-to-tip distances must be finite; branch length sum overflowed")
                 stack.append((child, child_distance))
-    if np.isinf(min_dist):
-        min_dist = 0.0
-        max_dist = 0.0
-        min_dist_leaf = tree.name
-        max_dist_leaf = tree.name
     return min_dist, max_dist, min_dist_leaf, max_dist_leaf
 
 
@@ -529,7 +453,9 @@ def _load_ncbi_taxa(taxonomy_queries):
     except Exception as exc:
         raise ValueError("Failed to initialize NCBITaxa database") from exc
     try:
-        name2id = ncbi.get_name_translator(names=list(set(taxonomy_queries)))
+        names = {name.lower(): name for name in taxonomy_queries}
+        translations = ncbi.get_name_translator(names=list(names.values()))
+        name2id = {name.lower(): taxids for name, taxids in translations.items()}
     except Exception as exc:
         raise ValueError("Failed to query scientific names in NCBITaxa") from exc
     return ncbi, name2id
@@ -537,7 +463,7 @@ def _load_ncbi_taxa(taxonomy_queries):
 
 def _assign_taxids(leaves, name2id):
     for leaf in leaves:
-        taxids = name2id.get(leaf.taxonomy_query, [])
+        taxids = name2id.get(leaf.taxonomy_query.lower(), [])
         if len(taxids) == 0:
             raise ValueError(f"No taxid found for scientific name: {leaf.taxonomy_query}")
         if len(taxids) > 1:
@@ -567,8 +493,15 @@ def taxonomic_annotation(
     leaves, taxonomy_queries = _parse_taxonomic_leaves(tree, species_parser)
     ncbi, name2id = _load_ncbi_taxa(taxonomy_queries)
     _assign_taxids(leaves, name2id)
+    internal_nodes = [node for node in tree.traverse() if not node.is_leaf]
+    for node in internal_nodes:
+        node.taxid = None
+        node.props.pop("taxid", None)
     try:
         ncbi.annotate_tree(tree, taxid_attr="taxid")
     except Exception as exc:
         raise ValueError("Failed to annotate tree with NCBI taxonomy") from exc
+    for node in internal_nodes:
+        node.taxid = node.props["taxid"]
+        node.sci_name = node.props["sci_name"]
     return tree

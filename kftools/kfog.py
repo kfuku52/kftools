@@ -2,28 +2,20 @@ import gzip
 import os
 import re
 import warnings
+import zlib
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from ._tables import (
-    MostRecentLookup as MostRecentLookup,
-)
-from ._tables import (
-    compute_delta as compute_delta,
-)
-from ._tables import (
-    get_most_recent as get_most_recent,
-)
-from ._tables import (
-    prepare_most_recent_lookup as prepare_most_recent_lookup,
-)
+from ._tables import MostRecentLookup, compute_delta, get_most_recent, prepare_most_recent_lookup
 from ._tree import copy_tree
 from ._typing import NotungRootStats, PathInput, RootStats, TreeSource
 from ._validation import coerce_path_argument, validate_boolean_flag
-from .kfexpression import calc_complementarity, calc_tau
+from .kfexpression import _expression_from_log2, _tau_from_expression, calc_complementarity
+from .kfexpression import calc_tau as calc_tau
 from .kfphylo import (
     add_numerical_node_labels,
     check_ultrametric,
@@ -120,8 +112,6 @@ def _parse_float_locale(value):
 
 
 def _node_age_from_children(node, age_by_node, context):
-    if not node.children:
-        return 0.0
     child_ages = [float(age_by_node[child] + child.dist) for child in node.children]
     min_age, max_age = min(child_ages), max(child_ages)
     if min_age != max_age:
@@ -144,7 +134,7 @@ def _nwk_attr_values(nodes, attr):
     n_nodes = len(nodes)
     attr_values_raw = [np.nan] * n_nodes
     for node in nodes:
-        attr_values_raw[node.branch_id] = getattr(node, attr, np.nan)
+        attr_values_raw[node.branch_id] = getattr(node, attr, node.props.get(attr, np.nan))
     # Let pandas infer a common dtype from all values.  Deriving the dtype from
     # one node can silently truncate mixed numeric attributes (e.g. 1.5 -> 1).
     return (
@@ -325,14 +315,11 @@ def _pair_lca(node_a, node_b, depth, cache):
 def _gene_coverage_context(gene_tree, species_leaf_node, species_depth, is_ultrametric):
     gene_nodes = list(gene_tree.traverse(strategy="postorder"))
     gene_coverage = {}
-    gene_has_missing_species = {}
     gene_age = {}
     lca_cache: dict[tuple[object, object], object] = {}
     for gn in gene_nodes:
         if gn.is_leaf:
-            covered_species_node = species_leaf_node.get(gn.name)
-            gene_coverage[gn] = covered_species_node
-            gene_has_missing_species[gn] = covered_species_node is None
+            gene_coverage[gn] = species_leaf_node.get(gn.name)
             if is_ultrametric:
                 gene_age[gn] = 0.0
             continue
@@ -340,9 +327,7 @@ def _gene_coverage_context(gene_tree, species_leaf_node, species_depth, is_ultra
         children = gn.children
         if is_ultrametric:
             gene_age[gn] = _node_age_from_children(gn, gene_age, "gene_tree")
-        has_missing_species = any(gene_has_missing_species[child] for child in children)
-        gene_has_missing_species[gn] = has_missing_species
-        if has_missing_species:
+        if any(gene_coverage[child] is None for child in children):
             gene_coverage[gn] = None
             continue
 
@@ -529,7 +514,6 @@ def _validated_ou_tables(df_regime, df_leaf):
     missing_leaf = sorted(required_leaf - set(df_leaf.columns))
     if missing_leaf:
         raise ValueError(f"leaf_file requires columns: {missing_leaf}")
-    df_regime, df_leaf = df_regime.copy(), df_leaf.copy()
     df_regime["regime"] = _validated_regime_series(df_regime, "regime_file")
     df_leaf["regime"] = _validated_regime_series(df_leaf, "leaf_file")
     traits = _validated_trait_columns(df_leaf, required_leaf)
@@ -537,7 +521,7 @@ def _validated_ou_tables(df_regime, df_leaf):
 
 
 def _ou_regime_map(nodes, df_regime):
-    rows = df_regime.loc[df_regime["regime"].notna(), ["node_name", "regime"]].copy()
+    rows = df_regime.loc[df_regime["regime"].notna(), ["node_name", "regime"]]
     invalid = rows["node_name"].map(lambda name: (not isinstance(name, str)) or (name.strip() == ""))
     if invalid.any():
         values = _invalid_column_values(rows, invalid, "node_name")
@@ -570,10 +554,8 @@ def _assign_ou_regimes(tree, regime_map):
 
 
 def _ou_mu_by_regime(df_leaf, tissues, nodes):
-    if "expectations" in df_leaf["param"].values:
-        df_leaf.loc[df_leaf["param"] == "expectations", "param"] = "mu"
-    columns = [column for column in df_leaf.columns if column not in ["node_name", "param"]]
-    mu_table = df_leaf.loc[df_leaf["param"] == "mu", columns].drop_duplicates().groupby("regime").mean().loc[:, tissues]
+    means = df_leaf.loc[df_leaf["param"].isin(["mu", "expectations"]), ["regime", *tissues]]
+    mu_table = means.drop_duplicates().groupby("regime").mean()
     mu_by_regime = dict(zip(mu_table.index.to_numpy(), mu_table.to_numpy(), strict=True))
     missing = sorted({node.regime for node in nodes} - set(mu_by_regime))
     if missing:
@@ -608,8 +590,7 @@ def _ou_node_arrays(nodes, mu_by_regime, num_tissues):
     return arrays
 
 
-def _add_ou_tau_values(df, arrays, mu_columns):
-    tau_values = calc_tau(df, mu_columns, unlog2=True, unPlus1=True)
+def _add_ou_tau_values(df, arrays, tau_values):
     branch_id, parent_labels = arrays["branch_id"], arrays["parent_labels"]
     tau_by_label = np.empty(len(branch_id), dtype=float)
     tau_by_label[branch_id] = tau_values
@@ -620,7 +601,7 @@ def _add_ou_tau_values(df, arrays, mu_columns):
     df["tau"], df["delta_tau"] = tau_values, delta_tau
 
 
-def _add_ou_shift_values(df, arrays):
+def _add_ou_shift_values(df, arrays, unlogged_mu):
     branch_id, mu_values = arrays["branch_id"], arrays["mu_values"]
     label_to_idx = np.empty(len(branch_id), dtype=np.int64)
     label_to_idx[branch_id] = np.arange(len(branch_id), dtype=np.int64)
@@ -633,7 +614,6 @@ def _add_ou_shift_values(df, arrays):
     complementarity_sisters = np.empty(len(branch_id), dtype=object)
     complementarity_sisters.fill(())
     max_mu = mu_values.max(axis=1)
-    unlogged_mu = np.clip(np.exp2(mu_values) - 1, a_min=0, a_max=None)
     for index in np.flatnonzero(arrays["is_shift"]):
         sister_labels = arrays["sister_branch_ids"][index]
         sister_indices = [label_to_idx[label] for label in sister_labels]
@@ -672,7 +652,7 @@ def ou2table(regime_file: PathInput, leaf_file: PathInput, input_tree_file: Path
     regime_file = coerce_path_argument(regime_file, "regime_file")
     leaf_file = coerce_path_argument(leaf_file, "leaf_file")
     input_tree_file = coerce_path_argument(input_tree_file, "input_tree_file")
-    if (not os.path.exists(input_tree_file)) or (not os.path.isfile(input_tree_file)):
+    if not os.path.isfile(input_tree_file):
         raise ValueError(f"input_tree_file must be an existing file path: {input_tree_file}")
     df_regime = _read_tsv(regime_file, "regime_file")
     df_leaf = _read_tsv(leaf_file, "leaf_file")
@@ -701,10 +681,12 @@ def ou2table(regime_file: PathInput, leaf_file: PathInput, input_tree_file: Path
             for column in ["branch_id", "regime", "is_shift", "num_child_shift", "sister_branch_ids"]
         }
     )
-    for col_idx, col in enumerate(cn3):
-        df[col] = arrays["mu_values"][:, col_idx]
-    _add_ou_tau_values(df, arrays, cn3)
-    _add_ou_shift_values(df, arrays)
+    df = pd.concat([df, pd.DataFrame(arrays["mu_values"], columns=cn3)], axis=1)
+    if not np.isfinite(arrays["mu_values"]).all():
+        raise ValueError("OU means for regimes used by the tree must contain finite numeric values")
+    unlogged_mu = _expression_from_log2(arrays["mu_values"], subtract_one=True)
+    _add_ou_tau_values(df, arrays, _tau_from_expression(unlogged_mu))
+    _add_ou_shift_values(df, arrays, unlogged_mu)
     return df.loc[:, cn]
 
 
@@ -723,19 +705,6 @@ def _annotate_misc_taxonomy(tree, nodes, tax_annot, species_parser):
     return tree
 
 
-def _dup_confidence_score(children, species_masks):
-    if len(children) < 2:
-        return 0.0
-    seen_once = 0
-    seen_multiple = 0
-    for child in children:
-        child_mask = species_masks[child]
-        seen_multiple |= seen_once & child_mask
-        seen_once |= child_mask
-    union_count = seen_once.bit_count()
-    return 0.0 if union_count == 0 else seen_multiple.bit_count() / union_count
-
-
 def _misc_descendant_statistics(tree):
     species_index: dict[str, int] = {}
     species_mask_by_node: dict[object, int] = {}
@@ -750,13 +719,15 @@ def _misc_descendant_statistics(tree):
             continue
         children = node.children
         species_mask = 0
+        shared_species = 0
         descendant_leaf_count = 0
         for child in children:
+            shared_species |= species_mask & species_mask_by_node[child]
             species_mask |= species_mask_by_node[child]
             descendant_leaf_count += num_leaf_by_node[child]
         species_mask_by_node[node] = species_mask
         num_leaf_by_node[node] = descendant_leaf_count
-        dup_conf_score_by_node[node] = _dup_confidence_score(children, species_mask_by_node)
+        dup_conf_score_by_node[node] = shared_species.bit_count() / species_mask.bit_count()
     return species_mask_by_node, num_leaf_by_node, dup_conf_score_by_node
 
 
@@ -783,13 +754,6 @@ def _misc_output_arrays(n_nodes):
     }
 
 
-def _misc_sister_label(node):
-    if node.up is None:
-        return -999
-    sister_labels = sorted(sister.branch_id for sister in node.get_sisters())
-    return sister_labels[0] if sister_labels else -999
-
-
 def _fill_misc_node_row(arrays, row_idx, node, statistics):
     species_masks, leaf_counts, dup_scores = statistics
     arrays["branch_id"][row_idx] = node.branch_id
@@ -798,18 +762,18 @@ def _fill_misc_node_row(arrays, row_idx, node, statistics):
     arrays["num_sp"][row_idx] = species_masks[node].bit_count()
     arrays["num_leaf"][row_idx] = leaf_counts[node]
     arrays["parent"][row_idx] = -999 if node.up is None else node.up.branch_id
-    arrays["sister"][row_idx] = _misc_sister_label(node)
     sister_labels = tuple(sorted(sister.branch_id for sister in node.get_sisters()))
     child_labels = tuple(sorted(child.branch_id for child in node.children))
+    if sister_labels:
+        arrays["sister"][row_idx] = sister_labels[0]
     arrays["sisters"][row_idx] = sister_labels
     arrays["children"][row_idx] = child_labels
     if node.is_leaf:
         return
-    if child_labels:
-        arrays["child1"][row_idx] = child_labels[0]
+    arrays["child1"][row_idx] = child_labels[0]
     if len(child_labels) >= 2:
         arrays["child2"][row_idx] = child_labels[1]
-    score = dup_scores.get(node, 0.0)
+    score = dup_scores[node]
     arrays["dup_conf_score"][row_idx] = score
     arrays["so_event"][row_idx] = "D" if score > 0 else "S"
 
@@ -844,23 +808,7 @@ def get_misc_node_statistics(
     for row_idx, node in enumerate(nodes):
         _fill_misc_node_row(arrays, row_idx, node, statistics)
     _fill_misc_parent_events(arrays, nodes, statistics[2])
-    columns = [
-        "branch_id",
-        "taxon",
-        "taxid",
-        "num_sp",
-        "num_leaf",
-        "so_event",
-        "dup_conf_score",
-        "parent",
-        "sister",
-        "sisters",
-        "child1",
-        "child2",
-        "children",
-        "so_event_parent",
-    ]
-    return pd.DataFrame(arrays, columns=columns)
+    return pd.DataFrame(arrays)
 
 
 def get_notung_root_stats(file: PathInput) -> NotungRootStats:
@@ -938,6 +886,23 @@ def get_root_stats(file: PathInput) -> RootStats:
     return out
 
 
+def _fasta_lengths(lines):
+    aligned = None
+    ungapped = 0
+    for line in lines:
+        if line.startswith(">"):
+            if aligned is not None:
+                yield aligned, ungapped
+            aligned = ungapped = 0
+        elif sequence := line.strip():
+            if aligned is None:
+                raise ValueError("alignment file must be FASTA-formatted with header lines starting with '>'")
+            aligned += len(sequence)
+            ungapped += len(sequence) - sequence.count("-")
+    if aligned is not None:
+        yield aligned, ungapped
+
+
 def get_aln_stats(file: PathInput) -> dict[str, int]:
     """Return num_site, num_seq, len_max, and len_min for plain-text FASTA.
 
@@ -945,51 +910,20 @@ def get_aln_stats(file: PathInput) -> dict[str, int]:
     the sequence alphabet is not validated. An empty file returns all zeros.
     """
     file = coerce_path_argument(file, "file")
-    out = {}
-    seq_lens_w_gap = []
-    seq_lens = []
-    seq_w_gap_len = 0
-    seq_len = 0
-    has_sequence = False
+    num_site = num_seq = len_min = len_max = 0
     try:
-        with open(file) as f:
-            for line in f:
-                if line.startswith(">"):
-                    if has_sequence:
-                        seq_lens_w_gap.append(seq_w_gap_len)
-                        seq_lens.append(seq_len)
-                    seq_w_gap_len = 0
-                    seq_len = 0
-                    has_sequence = True
-                    continue
-                seq_line = line.strip()
-                if not seq_line:
-                    continue
-                if not has_sequence:
-                    raise ValueError("alignment file must be FASTA-formatted with header lines starting with '>'")
-                seq_w_gap_len += len(seq_line)
-                seq_len += len(seq_line) - seq_line.count("-")
+        with open(file, encoding="utf-8") as f:
+            for aligned, ungapped in _fasta_lengths(f):
+                if not num_seq:
+                    num_site, len_min = aligned, ungapped
+                elif aligned != num_site:
+                    raise ValueError("all FASTA sequences must have the same aligned length")
+                num_seq += 1
+                len_max = max(len_max, ungapped)
+                len_min = min(len_min, ungapped)
     except (OSError, UnicodeDecodeError) as exc:
         raise ValueError(f"Failed to read file: {file}") from exc
-    if has_sequence:
-        seq_lens_w_gap.append(seq_w_gap_len)
-        seq_lens.append(seq_len)
-
-    if len(seq_lens_w_gap) == 0:
-        out["num_site"] = 0
-        out["num_seq"] = 0
-        out["len_max"] = 0
-        out["len_min"] = 0
-        return out
-
-    if len(set(seq_lens_w_gap)) != 1:
-        raise ValueError("all FASTA sequences must have the same aligned length")
-
-    out["num_site"] = max(seq_lens_w_gap)
-    out["num_seq"] = len(seq_lens)
-    out["len_max"] = max(seq_lens)
-    out["len_min"] = min(seq_lens)
-    return out
+    return {"num_site": num_site, "num_seq": num_seq, "len_max": len_max, "len_min": len_min}
 
 
 def get_iqtree_model_stats(file: PathInput) -> dict[str, str]:
@@ -1001,18 +935,14 @@ def get_iqtree_model_stats(file: PathInput) -> dict[str, str]:
     out = {}
     file = coerce_path_argument(file, "file")
     try:
-        with gzip.open(file, "rb") as f:
+        with gzip.open(file, "rt", encoding="utf-8") as f:
             for line in f:
-                decoded = line.decode()
-                if "best_model_AIC:" in decoded:
-                    out["iqtree_best_AIC"] = decoded.replace("best_model_AIC: ", "").replace("\n", "")
-                if "best_model_AICc:" in decoded:
-                    out["iqtree_best_AICc"] = decoded.replace("best_model_AICc: ", "").replace("\n", "")
-                if "best_model_BIC:" in decoded:
-                    out["iqtree_best_BIC"] = decoded.replace("best_model_BIC: ", "").replace("\n", "")
+                key, separator, model = line.partition(":")
+                if separator and key.strip() in {"best_model_AIC", "best_model_AICc", "best_model_BIC"}:
+                    out["iqtree_best_" + key.strip().removeprefix("best_model_")] = model.strip()
     except UnicodeDecodeError as exc:
         raise ValueError(f"gzip file must contain UTF-8 text: {file}") from exc
-    except (OSError, EOFError) as exc:
+    except (OSError, EOFError, zlib.error) as exc:
         raise ValueError(f"file is not a readable gzip file: {file}") from exc
     return out
 
@@ -1051,7 +981,10 @@ def _add_regime_gamma_values(out, traits):
             raise ValueError(f"alpha/sigma2 values must be finite to compute gamma for trait '{trait}'")
         if alpha_value == 0:
             raise ValueError(f"alpha_{trait} must be non-zero to compute gamma_{trait}")
-        out[f"gamma_{trait}"] = sigma_value / (2 * alpha_value)
+        try:
+            out[f"gamma_{trait}"] = float(Fraction(sigma_value) / (2 * Fraction(alpha_value)))
+        except OverflowError as exc:
+            raise ValueError(f"gamma_{trait} exceeds the finite range") from exc
 
 
 def regime2tree(file: PathInput) -> dict[str, object]:
@@ -1072,7 +1005,6 @@ def regime2tree(file: PathInput) -> dict[str, object]:
     missing_columns = sorted(required_columns - set(df.columns))
     if len(missing_columns) > 0:
         raise ValueError(f"regime2tree requires columns: {missing_columns}")
-    df = df.copy()
     df["regime"] = _validated_regime_series(df, "")
     out: dict[str, object] = {}
     non_nan_regimes = df["regime"].dropna()

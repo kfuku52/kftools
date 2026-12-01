@@ -39,3 +39,6 @@ class TestKFUtil(unittest.TestCase):
             kfutil.rgb_to_hex("a", 0.0, 0.0)
         with self.assertRaisesRegex(ValueError, "must be finite"):
             kfutil.rgb_to_hex(np.nan, 0.0, 0.0)
+
+    def test_rgb_channels_accept_narrow_numpy_integers(self):
+        self.assertEqual(kfutil.rgb_to_hex(np.int8(1), np.int8(0), np.int8(1)), "#FF00FF")

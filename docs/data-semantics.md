@@ -118,7 +118,10 @@ Target refinements are never collapsed or resolved implicitly. Vertex-root
 transfers retain target branch lengths and pairwise tip distances. For a binary
 root with a positive total source root-child length, the source length ratio
 divides the target's root edge length. If both source lengths are zero, that
-redistribution is skipped. Target lengths elsewhere are not replaced.
+redistribution is skipped. A matching binary split retains the existing root
+node and its non-empty name. Target edges that are split or joined require
+finite, non-negative lengths. A resulting edge length exceeding the finite
+range raises `ValueError`.
 
 ## Species parsing and taxonomy
 
@@ -144,7 +147,9 @@ time, disk space, and a writable data directory. Initialize it deliberately
 before a large run, and record the database snapshot when reproducing results.
 See [ETE's taxonomy documentation](https://etetoolkit.github.io/ete/reference/reference_taxonomy.html).
 Missing names raise `ValueError`; multiple taxid matches emit `RuntimeWarning`
-and use the first match. `get_misc_node_statistics` skips NCBI access by default
+and use the first match. ETE derives internal taxids and scientific names from
+the current leaves on each annotation. Leaf display names retain the parser's
+qualifiers. `get_misc_node_statistics` skips NCBI access by default
 (`tax_annot=False`), filling `taxid` with `-999`.
 
 ## Node tables and ancestor lookup
@@ -158,7 +163,8 @@ Join and compare node tables by `branch_id`, not by dataframe row position.
 `nwk2table` sorts rows by branch ID; other tree-to-table functions can return
 traversal order. Specify an attribute explicitly, for example
 `nwk2table(tree, attr="name", parent=True)`; the historical `attr=""` default
-produces an empty-named, missing-value column.
+produces an empty-named, missing-value column. For a requested attribute,
+`nwk2table` reads the Python attribute first, then the ETE node property.
 
 | Table | Missing scalar relationships | Complete relationships |
 | --- | --- | --- |
@@ -188,7 +194,8 @@ missing parent or value yields NaN. An existing `delta_<column>` is overwritten
 in the result, and numeric text in the selected input column is converted.
 Integer input columns are subtracted using Python integers and return an object
 delta column, preserving exact differences even outside int64 bounds. Missing
-relationships/values still yield NaN; the original value column keeps its dtype.
+relationships/values still yield NaN. Integer text with missing rows uses a
+nullable integer column when its observed values fit int64 or uint64.
 
 `get_most_recent` and `MostRecentLookup.find` start at the requested node itself
 and walk toward the root, returning the first matching row's requested value.
@@ -217,7 +224,9 @@ constant x uses the response mean/median with an unidentified slope.
 | `stacked_barplot` | Averages each component's non-missing values within a category; rejects infinities |
 | `hist_boxplot` | Omits missing category/value rows from each distribution; rejects infinities |
 
-`hist_boxplot` raises `ValueError` if an observed category has no retained values.
+`hist_boxplot` raises `ValueError` if an observed category has no retained values or no values
+inside the histogram bins. Rows without a category do not set the automatic
+axis limits. Explicit `xlim` values set the visible bounds independently of bin edges.
 
 Stacked bars first average each component, then stack the means. Positive and
 negative means accumulate separately from zero. Entirely missing components
@@ -246,7 +255,8 @@ select `X < Y`, and negative values select `X > Y`. The confidence interval is
 always a two-sided `1 - alpha` t approximation and is not clipped to `[0, 1]`.
 `alpha` defaults to `0.05` and must be strictly between zero and one.
 `dof` is the approximate t-distribution degrees of freedom. Zero pooled
-variance raises `ValueError`.
+variance raises `ValueError`. Masked observations in `bm_test` also raise
+`ValueError`. Integer arrays retain their ordering above `2**53`.
 
 `brunner_munzel_test` returns only `(statistic, pvalue)` after filtering its
 samples. `alternative` accepts `less`/`l`, `greater`/`g`, and `two_sided`;

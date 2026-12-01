@@ -127,7 +127,8 @@ F1X4 is not implemented here.
 
 `kfog.get_iqtree_model_stats` reads a **gzip-compressed ModelFinder checkpoint**,
 normally `*.model.gz`, containing `best_model_AIC:`, `best_model_AICc:`, and
-`best_model_BIC:` lines. It returns the model names as `iqtree_best_AIC`,
+`best_model_BIC:` records. The key must occupy the field before the first colon. Spaces, tabs,
+and line endings around the model name are stripped. It returns the names as `iqtree_best_AIC`,
 `iqtree_best_AICc`, and `iqtree_best_BIC`. It does not parse the ordinary `.log`
 or `.iqtree` report, and simply gzipping those reports does not convert their
 contents to the expected format. Absent keys are omitted from the result. For

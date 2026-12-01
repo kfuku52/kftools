@@ -6,15 +6,22 @@ import scipy.stats as stats
 from numpy.typing import ArrayLike, NDArray
 
 
-def _validate_sample(sample: ArrayLike, sample_name: str) -> NDArray[np.float64]:
+def _validate_sample(sample: ArrayLike, sample_name: str, *, omit_missing: bool = False) -> NDArray:
+    if not omit_missing and np.ma.is_masked(sample):
+        raise ValueError(f"{sample_name} must contain only finite numeric values")
     try:
-        arr = np.asarray(sample, dtype=float).reshape(-1)
+        arr = np.ma.asarray(sample).compressed() if omit_missing else np.asarray(sample).reshape(-1)
+        if arr.dtype.kind not in "biuf":
+            arr = arr.astype(float)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{sample_name} must contain numeric values") from exc
+    finite = np.isfinite(arr)
+    if omit_missing:
+        arr = arr[finite]
+    elif not finite.all():
+        raise ValueError(f"{sample_name} must contain only finite numeric values")
     if arr.size < 2:
         raise ValueError(f"{sample_name} must contain at least 2 values")
-    if not np.isfinite(arr).all():
-        raise ValueError(f"{sample_name} must contain only finite numeric values")
     return arr
 
 
@@ -75,12 +82,18 @@ def bm_test(
     # All rights reserved.
 
     ttype, alpha = _validate_bm_options(ttype, alpha)
-    x = _validate_sample(x, "x")
-    y = _validate_sample(y, "y")
-    N_x = x.size
-    N_y = y.size
+    return _bm_test(_validate_sample(x, "x"), _validate_sample(y, "y"), ttype, alpha)
 
-    cat_x_y = np.concatenate([x, y])
+
+def _bm_test(x, y, ttype, alpha):
+    N_x, N_y = x.size, y.size
+    if x.dtype != y.dtype and np.result_type(x, y).kind == "f" and (x.dtype.kind in "iu" or y.dtype.kind in "iu"):
+        # Mixed signed/unsigned integers and floats can round to false ties on
+        # concatenation. Python compares their values exactly before ranking.
+        pooled = np.concatenate((x.astype(object), y.astype(object)))
+        _, cat_x_y = np.unique(pooled, return_inverse=True)
+    else:
+        cat_x_y = np.concatenate([x, y])
 
     R_total = stats.rankdata(cat_x_y, method="average")
     R_x = R_total[:N_x]
@@ -91,8 +104,8 @@ def bm_test(
 
     Pest = (Ravr_y - Ravr_x) / (N_x + N_y) + 0.5
 
-    Ri_x = stats.rankdata(x, method="average")
-    Ri_y = stats.rankdata(y, method="average")
+    Ri_x = stats.rankdata(R_x, method="average")
+    Ri_y = stats.rankdata(R_y, method="average")
 
     S2_x = _calc_S2(R_x, Ri_x, Ravr_x)
     S2_y = _calc_S2(R_y, Ri_y, Ravr_y)
@@ -101,8 +114,6 @@ def bm_test(
     if variance_term <= 0:
         raise ValueError("Brunner-Munzel test is undefined when pooled variance is zero")
     w_denominator = (N_x + N_y) * math.sqrt(variance_term)
-    if w_denominator == 0:
-        raise ValueError("Brunner-Munzel test is undefined because the test denominator is zero")
     W = ((N_x * N_y) * (Ravr_y - Ravr_x)) / w_denominator
 
     nS2_x = N_x * S2_x
@@ -114,7 +125,7 @@ def bm_test(
         raise ValueError("Brunner-Munzel test is undefined because the degree-of-freedom denominator is zero")
     f_hat = f_hat_num / f_hat_den
 
-    critical_t = float(stats.t.ppf(1 - (alpha / 2), f_hat))
+    critical_t = float(stats.t.isf(alpha / 2, f_hat))
     int_t = critical_t * math.sqrt((S2_x / (N_x * N_y * N_y)) + (S2_y / (N_x * N_x * N_y)))
     C_l = Pest - int_t
     C_h = Pest + int_t
@@ -130,29 +141,13 @@ def brunner_munzel_test(x: ArrayLike, y: ArrayLike, alternative: str = "two_side
     ``"greater"``/``"g"``, ``"less"``/``"l"``, and ``"two_sided"``. Case is
     ignored; hyphens, periods, and spaces can replace the underscore.
     """
-    try:
-        x = np.asarray(np.ma.asarray(x).compressed().view(np.ndarray), dtype=float).reshape(-1)
-        y = np.asarray(np.ma.asarray(y).compressed().view(np.ndarray), dtype=float).reshape(-1)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("x and y must contain numeric values") from exc
-    x = x[np.isfinite(x)]
-    y = y[np.isfinite(y)]
-    if x.size < 2:
-        raise ValueError("x must contain at least 2 values after removing missing/non-finite entries")
-    if y.size < 2:
-        raise ValueError("y must contain at least 2 values after removing missing/non-finite entries")
+    x = _validate_sample(x, "x", omit_missing=True)
+    y = _validate_sample(y, "y", omit_missing=True)
     if not isinstance(alternative, str):
         raise ValueError("alternative must be a string")
     alternative_norm = alternative.lower().replace("-", "_").replace(" ", "_").replace(".", "_")
-    allowed_alternatives = {"greater", "g", "less", "l", "two_sided"}
-    if alternative_norm not in allowed_alternatives:
-        raise ValueError(f"alternative must be one of {sorted(allowed_alternatives)}")
-    ttype = {
-        "greater": -1,
-        "g": -1,
-        "less": 1,
-        "l": 1,
-        "two_sided": 0,
-    }[alternative_norm]
-    statistic, _, probability, _, _, _ = bm_test(x, y, ttype=ttype)
+    alternatives = {"greater": -1, "g": -1, "less": 1, "l": 1, "two_sided": 0}
+    if alternative_norm not in alternatives:
+        raise ValueError(f"alternative must be one of {sorted(alternatives)}")
+    statistic, _, probability, _, _, _ = _bm_test(x, y, alternatives[alternative_norm], 0.05)
     return statistic, probability

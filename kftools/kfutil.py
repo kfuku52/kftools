@@ -29,7 +29,7 @@ def rgb_to_hex(r: float, g: float, b: float) -> str:
             raise ValueError("RGB channel values must be finite")
         if (channel < 0) or (channel > 1):
             raise ValueError("RGB channel values must be between 0 and 1")
-        rgb[i] = int(np.round(channel * 255, decimals=0))
+        rgb[i] = round(float(channel) * 255)
     return f"#{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X}"
 
 

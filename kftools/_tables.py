@@ -12,6 +12,12 @@ import pandas as pd
 from ._validation import is_hashable
 
 
+def require_unique_columns(frame, selected):
+    duplicates = frame.columns[frame.columns.duplicated()]
+    if duplicates.isin(selected).any():
+        raise ValueError("selected dataframe columns must not contain duplicate column names")
+
+
 def _validate_column_name(column_name, argument_name):
     if not isinstance(column_name, str):
         raise ValueError(f"{argument_name} must be a string column name")
@@ -56,6 +62,17 @@ def _scalar_values_equal(left, right):
     return isinstance(comparison, (bool, np.bool_)) and bool(comparison)
 
 
+def _numeric_delta_values(values):
+    if pd.api.types.is_numeric_dtype(values.dtype) or not values.hasnans:
+        return pd.to_numeric(values, errors="coerce")
+    # Infer from the observed tokens before introducing missing rows. Otherwise
+    # pandas may round large integer strings through float64.
+    observed = pd.to_numeric(values.reset_index(drop=True).dropna(), errors="coerce")
+    if pd.api.types.is_integer_dtype(observed.dtype):
+        observed = observed.astype("UInt64" if pd.api.types.is_unsigned_integer_dtype(observed.dtype) else "Int64")
+    return observed.reindex(range(len(values))).set_axis(values.index)
+
+
 def compute_delta(df: pd.DataFrame, column: str) -> pd.DataFrame:
     """Copy a frame and set delta_<column> to child-minus-parent values.
 
@@ -72,13 +89,14 @@ def compute_delta(df: pd.DataFrame, column: str) -> pd.DataFrame:
     missing_columns = sorted(required_columns - set(df.columns))
     if len(missing_columns) > 0:
         raise ValueError(f"compute_delta requires columns: {missing_columns}")
+    require_unique_columns(df, required_columns)
     out = df.copy()
     _validate_non_missing_series_values(out["branch_id"], "compute_delta branch_id column")
     _validate_hashable_series_values(out["branch_id"], "compute_delta branch_id column")
     _validate_hashable_series_values(out["parent"], "compute_delta parent column")
     if not out["branch_id"].is_unique:
         raise ValueError("compute_delta requires unique branch_id values")
-    numeric_column = pd.to_numeric(out[column], errors="coerce")
+    numeric_column = _numeric_delta_values(out[column])
     invalid_numeric_mask = out[column].notna() & numeric_column.isna()
     if invalid_numeric_mask.any():
         invalid_values = sorted(set(out.loc[invalid_numeric_mask, column].astype(str)))
@@ -94,12 +112,11 @@ def compute_delta(df: pd.DataFrame, column: str) -> pd.DataFrame:
             f"compute_delta requires finite numeric values in column '{column}'; invalid values: {invalid_values}"
         )
     out[column] = numeric_column
-    value_by_label = out.set_index("branch_id")[column]
     if pd.api.types.is_integer_dtype(numeric_column.dtype):
         # Python integers preserve exact differences beyond fixed-width bounds.
         numeric_column = numeric_column.astype(object).where(numeric_column.notna(), np.nan)
-        value_by_label = value_by_label.astype(object).where(value_by_label.notna(), np.nan)
-    parent_values = out["parent"].map(value_by_label)
+    value_by_label = numeric_column.set_axis(df["branch_id"])
+    parent_values = df["parent"].map(value_by_label)
     out[f"delta_{column}"] = numeric_column - parent_values
     return out
 
@@ -116,6 +133,7 @@ def _most_recent_table(b, og, target_col, return_col, og_col):
     missing_columns = sorted(required_columns - set(b.columns))
     if len(missing_columns) > 0:
         raise ValueError(f"get_most_recent requires columns: {missing_columns}")
+    require_unique_columns(b, required_columns)
     columns = list(dict.fromkeys(["branch_id", "parent", target_col, return_col]))
     b_og = b.loc[b[og_col] == og, columns]
     _validate_non_missing_series_values(b_og["branch_id"], "get_most_recent branch_id column")
@@ -127,19 +145,16 @@ def _most_recent_table(b, og, target_col, return_col, og_col):
 def _walk_most_recent(b_og, nl, target_col, target_value, return_col):
     current_nl = nl
     visited_nl = set()
-    while True:
-        if current_nl in visited_nl:
-            return np.nan
-        if current_nl not in b_og.index:
-            return np.nan
+    while current_nl not in visited_nl and current_nl in b_og.index:
         visited_nl.add(current_nl)
         current_value = b_og.at[current_nl, target_col]
         if _scalar_values_equal(current_value, target_value):
             return b_og.at[current_nl, return_col]
         current_parent = b_og.at[current_nl, "parent"]
-        if pd.isna(current_parent):
+        if _is_missing_scalar(current_parent):
             return np.nan
         current_nl = current_parent
+    return np.nan
 
 
 @dataclass(frozen=True)
@@ -156,7 +171,7 @@ class MostRecentLookup:
         _validate_hashable_scalar(nl, "nl must be a hashable scalar branch_id value")
         _validate_hashable_scalar(og, "og must be a hashable value comparable to the orthogroup column")
         b_og = self.tables.get(og)
-        if b_og is None or (nl not in b_og.index):
+        if b_og is None:
             return np.nan
         return _walk_most_recent(b_og, nl, self.target_col, target_value, self.return_col)
 
@@ -182,6 +197,7 @@ def prepare_most_recent_lookup(
     if missing_columns:
         raise ValueError(f"prepare_most_recent_lookup requires columns: {missing_columns}")
 
+    require_unique_columns(b, required_columns)
     columns = list(dict.fromkeys(["branch_id", "parent", target_col, return_col, og_col]))
     prepared_source = b.loc[:, columns]
     _validate_non_missing_series_values(prepared_source["branch_id"], "prepare_most_recent_lookup branch_id column")
@@ -223,6 +239,4 @@ def get_most_recent(
     _validate_hashable_scalar(nl, "nl must be a hashable scalar branch_id value")
     _validate_hashable_scalar(og, "og must be a hashable value comparable to the orthogroup column")
     b_og = _most_recent_table(b, og, target_col, return_col, og_col)
-    if b_og.empty or (nl not in b_og.index):
-        return np.nan
     return _walk_most_recent(b_og, nl, target_col, target_value, return_col)

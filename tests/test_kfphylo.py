@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,7 +11,7 @@ import numpy as np
 
 matplotlib.use("Agg")
 
-from kftools import kfphylo
+from kftools import kfog, kfphylo
 
 
 class TestKFPhylo(unittest.TestCase):
@@ -250,27 +251,23 @@ class TestKFPhylo(unittest.TestCase):
             kfphylo.taxonomic_annotation(tree)
 
     def test_kfphylo_taxonomic_annotation_uses_species_parser_without_rewriting_labels(self):
-        class DummyNcbi:
-            def __init__(self):
-                self.names = None
-                self.annotated = False
-
-            def get_name_translator(self, names):
-                self.names = sorted(names)
-                return {"Amoeba": [2812], "Dictyostelium discoideum": [5786]}
-
-            def annotate_tree(self, tree, taxid_attr="taxid"):
-                self.annotated = True
-
-        tree = ete4.PhyloTree(
-            "(Dictyostelium_cf_discoideum|gene1:1,Amoeba_sp_JDSRuffled|gene2:1);",
-            parser=1,
-        )
-        dummy_ncbi = DummyNcbi()
-        with mock.patch("kftools.kfphylo.ete4.NCBITaxa", return_value=dummy_ncbi):
-            out = kfphylo.taxonomic_annotation(tree, species_parser="taxonomic")
-        self.assertEqual(dummy_ncbi.names, ["Amoeba", "Dictyostelium discoideum"])
-        self.assertTrue(dummy_ncbi.annotated)
+        database = sqlite3.connect(":memory:")
+        self.addCleanup(database.close)
+        database.executescript("""
+            CREATE TABLE species (taxid INTEGER, spname TEXT COLLATE NOCASE, track TEXT, rank TEXT, common TEXT);
+            CREATE TABLE merged (taxid_old INTEGER, taxid_new INTEGER);
+            INSERT INTO species VALUES (1, 'root', '1', 'root', ''), (2812, 'Amoeba', '2812,1', 'genus', ''),
+                (5786, 'Dictyostelium discoideum', '5786,1', 'species', '');
+        """)
+        ncbi = object.__new__(ete4.NCBITaxa)
+        ncbi.db = database
+        out = ete4.PhyloTree("(Dictyostelium_cf_discoideum|gene1:1,Amoeba_sp_JDSRuffled|gene2:1);", parser=1)
+        kfog.get_misc_node_statistics(out)
+        with mock.patch("kftools.kfphylo.ete4.NCBITaxa", return_value=ncbi):
+            table = kfog.get_misc_node_statistics(out, tax_annot=True, species_parser="taxonomic")
+            self.assertEqual(set(table["taxid"]), {1, 2812, 5786})
+            self.assertEqual(out.sci_name, "root")
+            self.assertEqual(out.taxid, out.props["taxid"])
         self.assertEqual(
             [leaf.name for leaf in out.leaves()],
             ["Dictyostelium_cf_discoideum|gene1", "Amoeba_sp_JDSRuffled|gene2"],

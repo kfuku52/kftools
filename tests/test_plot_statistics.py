@@ -91,3 +91,10 @@ def test_adjusted_r_squared_requires_ols(ax):
     with pytest.raises(ValueError, match="only available"):
         kfplot.ols_annotations([1, 2, 3], [2, 3, 4], ax=ax, method="quantreg", stats="rsquared_adj")
     assert not ax.lines and not ax.texts
+
+
+def test_ols_fit_handles_large_finite_offsets(ax):
+    x = np.array([1.0, 1.1, 1.2]) * 1e308
+    kfplot.ols_annotations(x, [1e308, 1.1e308, 1.2e308], ax=ax, method="ols", stats="slope")
+    np.testing.assert_allclose(ax.lines[0].get_ydata(), x[[0, -1]])
+    assert ax.texts[0].get_text().strip() == "slope = 1.00"

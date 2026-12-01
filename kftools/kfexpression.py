@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 from numpy.typing import ArrayLike, NDArray
 
+from ._tables import require_unique_columns
 from ._validation import validate_boolean_flag as _validate_boolean_flag
 
 
@@ -29,10 +30,8 @@ def calc_complementarity(array1: ArrayLike, array2: ArrayLike) -> float:
         raise ValueError("array1 and array2 must contain non-negative values")
     max_values = np.maximum(arr1, arr2)
     abs_diff = np.abs(arr1 - arr2)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        rel_diff = np.divide(abs_diff, max_values, out=np.zeros_like(abs_diff), where=(max_values != 0))
-    normalized_dif = rel_diff.mean()
-    return float(normalized_dif)
+    rel_diff = np.divide(abs_diff, max_values, out=np.zeros_like(abs_diff), where=(max_values != 0))
+    return float(rel_diff.mean())
 
 
 def _validate_tau_columns(df, columns):
@@ -57,8 +56,7 @@ def _validate_tau_columns(df, columns):
     missing_columns = [col for col in columns if col not in df.columns]
     if len(missing_columns) > 0:
         raise ValueError(f"columns not found in dataframe: {missing_columns}")
-    if df.columns[df.columns.isin(columns)].has_duplicates:
-        raise ValueError("selected dataframe columns must not contain duplicate column names")
+    require_unique_columns(df, columns)
     return columns
 
 
@@ -70,18 +68,31 @@ def _prepare_tau_matrix(df, columns, unlog2, unPlus1):
     if not np.isfinite(x).all():
         raise ValueError("columns must contain finite numeric values")
     if unlog2:
-        with np.errstate(over="ignore", invalid="ignore"):
-            x = np.exp2(x)
-        if unPlus1:
-            x = x - 1
-        if not np.isfinite(x).all():
-            raise ValueError("unlog2 transformation produced non-finite values; input values are out of range")
-        x = np.clip(x, a_min=0, a_max=None)
-    else:
-        x = np.asarray(x, dtype=float)
+        return _expression_from_log2(x, unPlus1)
     if np.any(x < 0):
         raise ValueError("columns must contain non-negative expression values")
     return x
+
+
+def _expression_from_log2(x, subtract_one):
+    with np.errstate(over="ignore"):
+        expression = np.exp2(x)
+        if subtract_one:
+            expression -= 1
+            # Avoid cancellation near zero while keeping exp2 exact at integer exponents.
+            small = np.abs(x) < 0.5
+            expression[small] = np.expm1(x[small] * np.log(2.0))
+    if not np.isfinite(expression).all():
+        raise ValueError("unlog2 transformation produced non-finite values; input values are out of range")
+    return np.maximum(expression, 0)
+
+
+def _tau_from_expression(x):
+    if x.shape[1] == 1:
+        return np.zeros(x.shape[0], dtype=float)
+    xmax = x.max(axis=1, keepdims=True)
+    ratio = np.divide(x, xmax, out=np.ones_like(x), where=xmax != 0)
+    return (1 - ratio).sum(axis=1) / (x.shape[1] - 1)
 
 
 def calc_tau(
@@ -102,17 +113,4 @@ def calc_tau(
     unPlus1 = _validate_boolean_flag(unPlus1, "unPlus1")
     columns = _validate_tau_columns(df, columns)
     x = _prepare_tau_matrix(df, columns, unlog2, unPlus1)
-    if x.shape[1] == 1:
-        return np.zeros(x.shape[0], dtype=float)
-    xmax = x.max(axis=1).reshape(x.shape[0], 1)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        ratio = np.divide(
-            x,
-            xmax,
-            out=np.full_like(x, np.nan, dtype=float),
-            where=(xmax != 0),
-        )
-    xadj = 1 - ratio
-    xadj = np.nan_to_num(xadj)
-    taus = xadj.sum(axis=1) / (x.shape[1] - 1)
-    return taus
+    return _tau_from_expression(x)

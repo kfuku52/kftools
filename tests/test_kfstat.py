@@ -77,3 +77,15 @@ class TestKFStat(unittest.TestCase):
         self.assertGreater(bm2_less, 0.0)
         self.assertAlmostEqual(bm2_two_sided, bm_two_sided_ref)
         self.assertAlmostEqual(bm2_less, bm_less_ref)
+
+    def test_masked_input_and_small_alpha(self):
+        with self.assertRaisesRegex(ValueError, "finite"):
+            kfstat.bm_test(np.ma.array([0, 1, 2], mask=[0, 1, 0]), [1, 2, 3])
+        result = kfstat.bm_test([0, 1, 2, 3], [2, 3, 4, 5], alpha=1e-17)
+        assert np.isfinite(result[-2:]).all()
+
+    def test_large_integer_ranks_are_invariant_to_translation(self):
+        x = np.array([1, 2, 3], dtype="int64")
+        y = np.array([2, 3, 4], dtype="uint64")
+        for test in (kfstat.bm_test, kfstat.brunner_munzel_test):
+            np.testing.assert_allclose(test(x + 2**53, y + 2**53), test(x, y))

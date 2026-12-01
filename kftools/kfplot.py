@@ -15,6 +15,7 @@ from numpy.typing import ArrayLike, NDArray
 from pandas.api.types import is_scalar
 
 from ._regression import fit_annotation_model
+from ._tables import require_unique_columns
 from ._validation import is_hashable, validate_boolean_flag
 
 if TYPE_CHECKING:
@@ -22,13 +23,6 @@ if TYPE_CHECKING:
 
 Color: TypeAlias = str | tuple[float, float, float] | tuple[float, float, float, float] | NDArray[np.generic]
 Palette: TypeAlias = str | Sequence[Color] | NDArray[np.generic] | None
-
-
-class _DefaultTextXY:
-    pass
-
-
-_DEFAULT_TEXTXY = _DefaultTextXY()
 
 
 def _pearsonr_fast(xval, yval):
@@ -40,6 +34,9 @@ def _pearsonr_fast(xval, yval):
     if n < 2:
         return np.nan, np.nan
 
+    # Power-of-two scaling keeps the centered sums of squares representable.
+    xarr = np.ldexp(xarr, -np.frexp(np.abs(xarr).max())[1])
+    yarr = np.ldexp(yarr, -np.frexp(np.abs(yarr).max())[1])
     x_center = xarr - xarr.mean()
     y_center = yarr - yarr.mean()
     x_norm = float(np.sqrt(np.dot(x_center, x_center)))
@@ -165,63 +162,39 @@ def _validate_stacked_column_list(columns, axis_name):
         raise ValueError(f"{axis_name} list must not contain duplicate column names")
 
 
-def _validate_stacked_axes(x, y, data):
-    x_is_str = isinstance(x, str)
-    y_is_str = isinstance(y, str)
-    x_is_list = isinstance(x, list)
-    y_is_list = isinstance(y, list)
-    if x_is_str == y_is_str:
-        raise ValueError("Exactly one of x and y must be a list, and the other must be a string column")
-    if x_is_list == y_is_list:
-        raise ValueError("Exactly one of x and y must be a list")
-    if (x_is_str and (not y_is_list)) or (y_is_str and (not x_is_list)):
-        raise ValueError("x/y types are invalid; expected one list and one string")
-    if x_is_str and (x.strip() == ""):
-        raise ValueError("x column name must be a non-empty string")
-    if y_is_str and (y.strip() == ""):
-        raise ValueError("y column name must be a non-empty string")
-    if x_is_list:
-        _validate_stacked_column_list(x, "x")
-    if y_is_list:
-        _validate_stacked_column_list(y, "y")
-    required_cols = list(x) + [y] if x_is_list else [x] + list(y)
-    missing_cols = [col for col in required_cols if col not in data.columns]
-    if len(missing_cols) > 0:
-        raise ValueError(f"Columns not found in data: {missing_cols}")
-    category_axis = y if x_is_list else x
-    _validate_hashable_column_values(
-        data=data,
-        column_name=category_axis,
-        argument_name="y" if x_is_list else "x",
-    )
-    return x_is_list, y_is_list
-
-
-def _stacked_frames(x, y, data, x_is_list, y_is_list):
-    dfs = {
-        "x": _coerce_numeric_columns(data, x, "x") if x_is_list else pd.DataFrame(data.loc[:, x]),
-        "y": _coerce_numeric_columns(data, y, "y") if y_is_list else pd.DataFrame(data.loc[:, y]),
-    }
-    return dfs, pd.concat([dfs["x"], dfs["y"]], axis=1)
-
-
-def _draw_stacked_bars(ax, x, y, colors, dfs, df, x_is_list):
-    if x_is_list:
-        columns, category, draw = dfs["x"].columns, y, ax.barh
-        category_argument = "y"
+def _stacked_columns(x, y, data):
+    if isinstance(x, str) and isinstance(y, list):
+        category, columns, horizontal = x, y, False
+    elif isinstance(y, str) and isinstance(x, list):
+        category, columns, horizontal = y, x, True
     else:
-        columns, category, draw = dfs["y"].columns, x, ax.bar
-        category_argument = "x"
-    grouped = df.groupby(category, sort=False, observed=True)[list(columns)].mean().dropna(how="all")
+        raise ValueError("Exactly one of x and y must be a list, and the other must be a string column")
+    category_axis, value_axis = ("y", "x") if horizontal else ("x", "y")
+    if not category.strip():
+        raise ValueError(f"{category_axis} column name must be a non-empty string")
+    _validate_stacked_column_list(columns, value_axis)
+    missing = [col for col in [category, *columns] if col not in data.columns]
+    if missing:
+        raise ValueError(f"Columns not found in data: {missing}")
+    require_unique_columns(data, [category, *columns])
+    _validate_hashable_column_values(data, category, category_axis)
+    numeric = _coerce_numeric_columns(data, columns, value_axis)
+    grouped = numeric.groupby(data[category], sort=False, observed=True).mean().dropna(how="all")
+    return grouped, horizontal
+
+
+def _draw_stacked_bars(ax, grouped, colors, horizontal):
+    draw = ax.barh if horizontal else ax.bar
+    category_argument = "y" if horizontal else "x"
     labels = _normalize_plot_category_labels(grouped.index, argument_name=category_argument)
     positive, negative = np.zeros(len(grouped)), np.zeros(len(grouped))
-    for i, value_column in enumerate(columns):
+    for i, value_column in enumerate(grouped.columns):
         values = grouped[value_column].fillna(0).to_numpy(dtype=float)
         offset = np.where(values >= 0, positive, negative)
         draw(
             labels,
             values,
-            **{"left" if x_is_list else "bottom": offset},
+            **{"left" if horizontal else "bottom": offset},
             color=_resolve_series_color(colors, i),
             linewidth=0,
         )
@@ -240,14 +213,13 @@ def stacked_barplot(
     """
     if not hasattr(data, "columns"):
         raise ValueError("data must be a pandas DataFrame-like object with columns")
-    x_is_list, y_is_list = _validate_stacked_axes(x, y, data)
+    grouped, horizontal = _stacked_columns(x, y, data)
     created_figure = None
     if ax is None:
         created_figure, ax = matplotlib.pyplot.subplots(nrows=1, ncols=1, figsize=(5, 5), sharex=False)
 
     try:
-        dfs, combined = _stacked_frames(x, y, data, x_is_list, y_is_list)
-        _draw_stacked_bars(ax, x, y, colors, dfs, combined, x_is_list)
+        _draw_stacked_bars(ax, grouped, colors, horizontal)
     except Exception:
         if created_figure is not None:
             matplotlib.pyplot.close(created_figure)
@@ -298,6 +270,7 @@ def _density_xy_values(x, y, df):
         raise ValueError("x and y must be string column names when df is provided")
     if (x not in df.columns) or (y not in df.columns):
         raise ValueError(f"df must include columns '{x}' and '{y}'")
+    require_unique_columns(df, [x, y])
     df_xy = df.loc[:, [x, y]].replace([np.inf, -np.inf], np.nan).dropna(axis=0)
     try:
         xval = pd.to_numeric(df_xy.iloc[:, 0], errors="raise").to_numpy(dtype=float)
@@ -539,6 +512,7 @@ def _validate_hist_inputs(df, x, category, alpha, box_step):
         raise ValueError(f"category column '{category}' was not found in df")
     if x not in df.columns:
         raise ValueError(f"x column '{x}' was not found in df")
+    require_unique_columns(df, [x, category])
     alpha = _finite_plot_number(alpha, "alpha must be a finite numeric value between 0 and 1")
     if (alpha < 0) or (alpha > 1):
         raise ValueError("alpha must be between 0 and 1")
@@ -569,8 +543,8 @@ def _hist_numeric_frame(df, x, category):
     if non_finite_x_mask.any():
         invalid_values = sorted(set(df.loc[non_finite_x_mask, x].astype(str)))
         raise ValueError(f"x column '{x}' must contain finite numeric values; invalid values: {invalid_values}")
-    out = df.copy()
-    out[x] = x_numeric.astype(float)
+    out = df.loc[df[category].notna(), list(dict.fromkeys([category, x]))].copy()
+    out[x] = x_numeric.loc[df[category].notna()].astype(float)
     return out
 
 
@@ -636,7 +610,7 @@ def _hist_categories_and_colors(df, category, colors):
     if not category_values:
         raise ValueError(f"category column '{category}' must contain at least one non-NaN value")
     if isinstance(colors, Mapping) and colors:
-        observed = df[category].dropna().tolist()
+        observed = set(category_values)
         unknown = [category_value for category_value in colors if category_value not in observed]
         if unknown:
             raise ValueError(f"colors contains categories that are not present in df[{category!r}]: {unknown}")
@@ -660,12 +634,14 @@ def _hist_category_color(colors, category_value, index):
 def _draw_hist_box_categories(ax, df, x, category, category_values, colors, bins, alpha, box_step):
     box_position = 1 + (box_step * len(category_values))
     yticks = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
-    grouped_values = {key: group[x].dropna() for key, group in df.groupby(category, sort=False)}
+    grouped_values = {key: group[x].dropna() for key, group in df.groupby(category, sort=False, observed=True)}
     for index, category_value in enumerate(category_values):
         color = _hist_category_color(colors, category_value, index)
-        values = grouped_values.get(category_value, pd.Series(dtype=float)).to_numpy(copy=False)
+        values = grouped_values[category_value].to_numpy(copy=False)
         if values.size == 0:
             raise ValueError(f"Category '{category_value}' has no non-NaN values in column '{x}'")
+        if not np.any((values >= bins[0]) & (values <= bins[-1])):
+            raise ValueError(f"Category '{category_value}' has no values within the histogram bins")
         ax.hist(
             values,
             bins=bins,
@@ -722,7 +698,7 @@ def hist_boxplot(
         yticks = _draw_hist_box_categories(ax, df, x, category, category_values, colors, bins, alpha, box_step)
         ax.set_xlabel(x)
         ax.set_ylabel("Cumulative frequency")
-        ax.set_xlim(np.mean([xlim[0], min(bins)]), np.mean([xlim[1], max(bins)]))
+        ax.set_xlim(*xlim)
         ax.set_ylim(-0.02, 1.1 + (box_step * len(category_values)))
         ax.set_yticks(yticks)
         yticklabels = [y for y in yticks if y <= 1] + category_values
@@ -752,8 +728,6 @@ def _normalize_annotation_stats(stats):
 
 
 def _annotation_text_coordinates(textxy):
-    if textxy is _DEFAULT_TEXTXY:
-        return [0.05, 0.95]
     try:
         values = list(textxy)
     except TypeError as exc:
@@ -778,6 +752,7 @@ def _annotation_numeric_data(x, y, data) -> tuple[str, str, pd.DataFrame]:
         raise ValueError("x and y must be string column names")
     if (x not in data.columns) or (y not in data.columns):
         raise ValueError(f"data must include columns '{x}' and '{y}'")
+    require_unique_columns(data, [x, y])
     if data.shape[0] < 2:
         raise ValueError("ols_annotations requires at least 2 rows")
     try:
@@ -787,9 +762,7 @@ def _annotation_numeric_data(x, y, data) -> tuple[str, str, pd.DataFrame]:
         raise ValueError("ols_annotations requires numeric x and y values") from exc
     if (not np.isfinite(x_numeric).all()) or (not np.isfinite(y_numeric).all()):
         raise ValueError("ols_annotations requires finite numeric values in x and y")
-    out = data.copy()
-    out[x], out[y] = x_numeric, y_numeric
-    return x, y, out.sort_values(x)
+    return x, y, pd.DataFrame({x: x_numeric, y: y_numeric}).sort_values(x)
 
 
 def _annotation_text(stats, sample_size, values, method):
@@ -830,7 +803,7 @@ def ols_annotations(
     ax: Axes | None = None,
     color: Color = "black",
     font_size: float = 8,
-    textxy: Sequence[float] | _DefaultTextXY = _DEFAULT_TEXTXY,
+    textxy: Sequence[float] = (0.05, 0.95),
     textva: str = "top",
     textha: str = "left",
     method: str = "quantreg",

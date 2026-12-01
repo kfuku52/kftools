@@ -188,11 +188,9 @@ def _parse_legacy_text(text):
     normalized_label = _normalize_species_label(text)
     if normalized_label is None:
         raise ValueError("parsed species text must not be empty")
-    parts = [part for part in normalized_label.split("_") if part != ""]
+    parts = normalized_label.split("_")
     if len(parts) < 2:
         raise ValueError("label must contain at least two underscore-delimited tokens")
-    if (parts[0] == "") or (parts[1] == ""):
-        raise ValueError("label must contain non-empty genus and species tokens")
     return SpeciesParseResult(
         species_label=f"{parts[0]}_{parts[1]}",
     )
@@ -346,14 +344,6 @@ def _coerce_parse_result(result):
     raise ValueError("parser result must be a string, sequence, dict, or SpeciesParseResult")
 
 
-def _parse_legacy(label):
-    return _parse_legacy_text(label)
-
-
-def _parse_taxonomic(label):
-    return _parse_taxonomic_text(label)
-
-
 def _compile_regex_pattern(pattern):
     try:
         compiled_pattern = re.compile(pattern) if isinstance(pattern, str) else pattern
@@ -371,20 +361,22 @@ def _build_regex_parser(pattern, group=None):
         match = compiled_pattern.search(label)
         if match is None:
             raise ValueError("label did not match regex species parser")
+        groups: Sequence[int | str]
         if group is not None:
-            if isinstance(group, (tuple, list)):
-                if len(group) != 2:
-                    raise ValueError("regex species parser group sequence must have length 2")
-                return _parse_species_text(f"{match.group(group[0])}_{match.group(group[1])}")
-            return _parse_species_text(str(match.group(group)))
-        group_dict = match.groupdict()
-        if ("genus" in group_dict) and ("species" in group_dict):
-            return _parse_species_text("{}_{}".format(group_dict["genus"], group_dict["species"]))
-        if match.lastindex is None:
-            return _parse_species_text(match.group(0))
-        if match.lastindex >= 2:
-            return _parse_species_text(f"{match.group(1)}_{match.group(2)}")
-        return _parse_species_text(str(match.group(1)))
+            groups = group if isinstance(group, (tuple, list)) else [group]
+            if isinstance(group, (tuple, list)) and len(groups) != 2:
+                raise ValueError("regex species parser group sequence must have length 2")
+        elif {"genus", "species"} <= match.groupdict().keys():
+            groups = ["genus", "species"]
+        else:
+            groups = range(1, min(match.lastindex, 2) + 1) if match.lastindex else [0]
+        try:
+            tokens = [match.group(key) for key in groups]
+        except (IndexError, TypeError) as exc:
+            raise ValueError("invalid regex species parser group") from exc
+        if any(not token for token in tokens):
+            raise ValueError("regex species parser requires non-empty matched groups")
+        return _parse_species_text("_".join(tokens))
 
     return _parse_regex
 
@@ -409,9 +401,9 @@ def _coerce_dict_species_parser(species_parser):
         group = species_parser["group"] if "group" in species_parser else species_parser.get("groups")
         return _build_regex_parser(species_parser["pattern"], group=group)
     if dict_parser_mode == "legacy":
-        return _parse_legacy
+        return _parse_legacy_text
     if dict_parser_mode == "taxonomic":
-        return _parse_taxonomic
+        return _parse_taxonomic_text
     if dict_parser_mode == "map":
         return _build_map_parser(species_parser.get("mapping"))
     raise ValueError(
@@ -441,14 +433,14 @@ def _coerce_sequence_species_parser(species_parser):
 
 def _coerce_species_parser(species_parser):
     if species_parser is None:
-        return _parse_legacy
+        return _parse_legacy_text
     if callable(species_parser):
         return species_parser
     if hasattr(species_parser, "search"):
         return _build_regex_parser(species_parser)
     if isinstance(species_parser, str):
         parser_mode = species_parser.strip()
-        named_parsers = {"legacy": _parse_legacy, "taxonomic": _parse_taxonomic}
+        named_parsers = {"legacy": _parse_legacy_text, "taxonomic": _parse_taxonomic_text}
         if parser_mode in named_parsers:
             return named_parsers[parser_mode]
         return _build_regex_parser(parser_mode)

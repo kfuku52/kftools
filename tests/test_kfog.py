@@ -681,3 +681,24 @@ def test_ou_requires_leaf_regime_column(ou_files):
 def test_unreadable_log_has_context(tmp_path):
     with pytest.raises(ValueError, match="Failed to read file"):
         kfog.get_notung_root_stats(tmp_path / "missing.log")
+
+
+def test_iqtree_checkpoint_reads_only_complete_keys_and_strips_whitespace(tmp_path):
+    path = tmp_path / "models.gz"
+    path.write_bytes(gzip.compress(b"best_model_BIC:\tHKY\r\ncomment: best_model_AIC: GTR\r\n"))
+    assert kfog.get_iqtree_model_stats(path) == {"iqtree_best_BIC": "HKY"}
+
+
+def test_corrupt_deflate_block_has_file_context(tmp_path):
+    path = tmp_path / "invalid.model.gz"
+    stream = bytearray(gzip.compress(b"best_model_AIC: GTR\n", mtime=0))
+    stream[10] |= 6  # Reserved DEFLATE block type.
+    path.write_bytes(stream)
+    with pytest.raises(ValueError, match="not a readable gzip file"):
+        kfog.get_iqtree_model_stats(path)
+
+
+def test_alignment_counts_empty_fasta_records(tmp_path):
+    path = tmp_path / "empty_records.fa"
+    path.write_text(">first\n\n>second\n")
+    assert kfog.get_aln_stats(path) == {"num_site": 0, "num_seq": 2, "len_min": 0, "len_max": 0}

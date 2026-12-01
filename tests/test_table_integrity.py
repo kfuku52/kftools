@@ -75,3 +75,11 @@ def test_ou_reads_node_names_as_lossless_identifiers(tmp_path, node_name):
     assert len(result) == 5
     assert result["is_shift"].sum() == 1
     np.testing.assert_allclose(result.loc[result["is_shift"] == 1, ["mu_leaf", "mu_root"]], [[2, 1]])
+
+
+@pytest.mark.parametrize(("column", "expected"), [("branch_id", [1, 1]), ("parent", [1, 1])])
+def test_delta_matches_original_text_identifiers_for_structural_columns(column, expected):
+    data = pd.DataFrame({"branch_id": ["01", "02", "03"], "parent": ["00", "01", "02"]})
+    # The first mapped parent has value zero, the next has value one.
+    result = kfog.compute_delta(data, column)
+    assert result[f"delta_{column}"].iloc[1:].tolist() == expected

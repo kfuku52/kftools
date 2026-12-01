@@ -154,3 +154,46 @@ def test_density_scatter_excludes_out_of_range_points_before_binning(hue_log):
 def test_tree_distance_overflow_is_rejected(operation, tree):
     with pytest.raises(ValueError, match="Root-to-tip distances must be finite"):
         operation(tree)
+
+
+def test_binary_root_transfer_preserves_valid_lengths_and_names():
+    target = "((A:1,C:1):2,B:8)Existing;"
+    same_split = kfphylo.transfer_root(target, "(B:0,(A,C):0);")
+    assert same_split.name == "Existing"
+    assert same_split.children[0].name is None
+    assert [child.dist for child in same_split.children] == [2, 8]
+    huge = kfphylo.transfer_root("(A:1e308,B:1e308);", "(A:1e308,B:1e308);")
+    assert [child.dist for child in huge.children] == [1e308, 1e308]
+    with pytest.raises(ValueError, match="finite"):
+        kfphylo.transfer_root("(A:1,B);", "(A:1,B:1);")
+
+
+def test_tiny_expression_uses_same_scale_for_tau_and_shift_metrics(tmp_path):
+    regimes, means, tree = ou_files(tmp_path, "trait")
+    means.write_text("node_name\tparam\tregime\tleft\tright\nRoot\tmu\t0\t0\t1e-18\nA\tmu\t1\t1e-18\t0\n")
+    result = kfog.ou2table(regimes, means, tree)
+    assert (result.tau == 1).all()
+    shifted = result.loc[result.is_shift == 1].iloc[0]
+    assert shifted.mu_complementarity == shifted.mu_complementarity_parent == 1
+
+
+def test_gamma_avoids_intermediate_overflow(tmp_path):
+    data = tmp_path / "regimes.tsv"
+    data.write_text("param\tregime\tx\nalpha\t\t1e308\nsigma2\t\t1e308\n")
+    assert kfog.regime2tree(data)["gamma_x"] == 0.5
+
+
+def test_delta_with_missing_numeric_text_preserves_integers_and_duplicate_index():
+    data = pd.DataFrame(
+        {"branch_id": [0, 1, 2], "parent": [-1, 0, 0], "v": [str(2**53 + 1), None, str(2**53 + 2)]}, index=[3, 3, 2]
+    )
+    result = kfog.compute_delta(data, "v")
+    assert result.index.tolist() == [3, 3, 2]
+    assert result.v.iloc[0] == 2**53 + 1
+    assert result.delta_v.iloc[2] == 1
+
+
+def test_tree_table_reads_ete_property():
+    tree = PhyloTree("(A:1,B:1);")
+    tree.add_prop("observation", 42)
+    assert kfog.nwk2table(tree, attr="observation").observation.dropna().tolist() == [42]

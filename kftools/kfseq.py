@@ -1,5 +1,6 @@
 import numbers
 from collections.abc import Mapping, Sequence
+from fractions import Fraction
 
 import numpy as np
 from ete4 import PhyloTree
@@ -12,14 +13,11 @@ CODON_POSITIONS = (0, 1, 2)
 CODON_LENGTH = 3
 
 
-def _validate_model_string(model):
+def _frequency_model_kind(model):
     if not isinstance(model, str):
         raise ValueError("model must be a string")
     if model.strip() == "":
         raise ValueError("model must not be empty")
-
-
-def _frequency_model_kind(model):
     tokens = [token.strip() for token in model.split("+")]
     frequency_tokens = [token for token in tokens if token in {"F1X4", "F3X4"}]
     if len(frequency_tokens) != 1:
@@ -37,7 +35,7 @@ def _normalize_nucleotide_frequencies(freqs):
         freqs[nuc] = scaled[nuc] / scale_factor
 
 
-def _canonicalize_codon_frequencies(codon_freqs):
+def _scaled_codon_frequencies(codon_freqs):
     validated = []
     for codon, codon_freq in codon_freqs.items():
         if (not isinstance(codon, str)) or (len(codon) != CODON_LENGTH):
@@ -58,10 +56,7 @@ def _canonicalize_codon_frequencies(codon_freqs):
     maximum = max((value for _, value in validated), default=0.0)
     if maximum <= 0:
         raise ValueError("Nucleotide frequencies must have a positive total")
-    canonicalized: dict[str, float] = {}
-    for codon_upper, codon_freq in validated:
-        canonicalized[codon_upper] = canonicalized.get(codon_upper, 0) + codon_freq / maximum
-    return canonicalized
+    return [(codon, value / maximum) for codon, value in validated]
 
 
 def _validate_nucleotide_frequency_dict(freqs):
@@ -95,20 +90,12 @@ def codon2nuc_freqs(
         codon_freqs = {}
     if not isinstance(codon_freqs, Mapping):
         raise ValueError("codon_freqs must be a mapping from codon strings to frequencies")
-    _validate_model_string(model)
     frequency_model = _frequency_model_kind(model)
-    codon_freqs = _canonicalize_codon_frequencies(codon_freqs)
-    if frequency_model == "F1X4":
-        nuc_freqs = [dict.fromkeys(NUCLEOTIDES, 0.0)]
-        for codon, codon_freq in codon_freqs.items():
-            for nuc in NUCLEOTIDES:
-                nuc_count = sum(nuc == c for c in codon)
-                nuc_freqs[0][nuc] += codon_freq * nuc_count / CODON_LENGTH
-    else:
-        nuc_freqs = [dict.fromkeys(NUCLEOTIDES, 0.0) for _ in CODON_POSITIONS]
-        for codon_pos in CODON_POSITIONS:
-            for codon, codon_freq in codon_freqs.items():
-                nuc_freqs[codon_pos][codon[codon_pos]] += codon_freq / CODON_LENGTH
+    pooled = frequency_model == "F1X4"
+    nuc_freqs = [dict.fromkeys(NUCLEOTIDES, 0.0) for _ in range(1 if pooled else CODON_LENGTH)]
+    for codon, weight in _scaled_codon_frequencies(codon_freqs):
+        for position, nucleotide in enumerate(codon):
+            nuc_freqs[0 if pooled else position][nucleotide] += weight
     for freqs in nuc_freqs:
         _normalize_nucleotide_frequencies(freqs)
     return nuc_freqs
@@ -130,14 +117,18 @@ def nuc_freq2theta(nuc_freqs: Sequence[dict[str, float]] | None = None) -> list[
         if not isinstance(freqs, dict):
             raise ValueError("each entry in nuc_freqs must be a dictionary")
         _validate_nucleotide_frequency_dict(freqs)
-        freqs = dict(freqs)
-        _normalize_nucleotide_frequencies(freqs)
-        AT_freq = freqs["A"] + freqs["T"]
-        GC_freq = freqs["G"] + freqs["C"]
-        theta = GC_freq
-        theta1 = freqs["A"] / (freqs["A"] + freqs["T"]) if AT_freq != 0 else 0.5
-        theta2 = freqs["G"] / (freqs["G"] + freqs["C"]) if GC_freq != 0 else 0.5
-        thetas.append({"theta": theta, "theta1": theta1, "theta2": theta2})
+        # Keep within-pair proportions even when that pair is tiny relative to the other two bases.
+        a, t, c, g = (Fraction(float(freqs[nuc])) for nuc in NUCLEOTIDES)
+        at, gc = a + t, g + c
+        if not (at or gc):
+            raise ValueError("Nucleotide frequencies must have a positive total")
+        thetas.append(
+            {
+                "theta": float(gc / (at + gc)),
+                "theta1": float(a / at) if at else 0.5,
+                "theta2": float(g / gc) if gc else 0.5,
+            }
+        )
     return thetas
 
 
@@ -166,7 +157,6 @@ def get_mapnh_thetas(model: str, thetas: Sequence[dict[str, float]] | None) -> s
     thetas is a list/tuple of one F1X4 or three F3X4 dictionaries, not a bare
     dictionary. Pass an empty list/tuple or None for an empty parameter string.
     """
-    _validate_model_string(model)
     frequency_model = _frequency_model_kind(model)
     if thetas is None:
         thetas = []
@@ -185,34 +175,26 @@ def get_mapnh_thetas(model: str, thetas: Sequence[dict[str, float]] | None) -> s
 
 def _read_target_fasta_sequence(alignment_file, leaf_name):
     seq_chunks: list[str] = []
-    in_target = False
-    found_target = False
-    target_header_count = 0
+    in_target = found_target = False
     try:
-        with open(alignment_file) as f:
+        with open(alignment_file, encoding="utf-8") as f:
             for line in f:
                 if line.startswith(">"):
                     header = line[1:].strip()
-                    header_id = header.split()[0] if header else ""
-                    is_target_header = (header == leaf_name) or (header_id == leaf_name)
-                    if is_target_header:
-                        target_header_count += 1
-                        if target_header_count > 1:
+                    in_target = header == leaf_name or header.split(maxsplit=1)[:1] == [leaf_name]
+                    if in_target:
+                        if found_target:
                             raise ValueError(f"leaf_name '{leaf_name}' appears multiple times in alignment_file")
                         found_target = True
-                        in_target = True
-                        seq_chunks = []
-                    else:
-                        in_target = False
                 elif in_target:
                     seq_chunks.append(line.strip())
     except (OSError, UnicodeDecodeError) as exc:
         raise ValueError(f"Failed to read alignment_file: {alignment_file}") from exc
-    seq = "".join(seq_chunks) if seq_chunks else None
-    if found_target and (seq is None):
-        raise ValueError(f"Sequence for leaf '{leaf_name}' is empty in alignment_file")
-    if seq is None:
+    if not found_target:
         raise ValueError(f"leaf_name '{leaf_name}' was not found in alignment_file")
+    seq = "".join(seq_chunks)
+    if not seq:
+        raise ValueError(f"Sequence for leaf '{leaf_name}' is empty in alignment_file")
     return seq.upper()
 
 
@@ -236,7 +218,6 @@ def alignment2nuc_freqs(leaf_name: str, alignment_file: PathInput, model: str) -
     ambiguity codes are rejected. Other records' lengths are not checked.
     F1X4 raises NotImplementedError after input validation.
     """
-    _validate_model_string(model)
     frequency_model = _frequency_model_kind(model)
     if (not isinstance(leaf_name, str)) or (leaf_name.strip() == ""):
         raise ValueError("leaf_name must be a non-empty string")
@@ -327,7 +308,7 @@ def _validate_subroot_theta_entries(subroot_thetas, subroot_names):
                 raise ValueError(
                     "All subroot theta dictionaries must share identical parameter keys across codon positions"
                 )
-    return reference_params
+    return subroot_thetas[subroot_names[0]][0].keys()
 
 
 def _average_root_theta_positions(subroot_thetas, subroot_names, params, branch_lengths):
@@ -361,7 +342,6 @@ def weighted_mean_root_thetas(
     equally. Children need unique non-empty names and three parameter dicts
     with matching keys. F1X4 raises NotImplementedError after validation.
     """
-    _validate_model_string(model)
     frequency_model = _frequency_model_kind(model)
     subroot_names, subroot_branch_lengths = _validate_subroot_nodes(subroot_thetas, tree)
     reference_params = _validate_subroot_theta_entries(subroot_thetas, subroot_names)

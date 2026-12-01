@@ -52,3 +52,11 @@ class TestKFSpecies(unittest.TestCase):
         self.assertEqual(ranked.species_label, "Bacillus_subtilis_subsp_168")
         self.assertEqual(ranked.scientific_name, "Bacillus subtilis subsp. 168")
         self.assertEqual(ranked.taxonomy_query, "Bacillus subtilis")
+
+    def test_optional_or_unknown_regex_groups_cannot_become_species_names(self):
+        for config in [
+            r"(?P<genus>Homo)(?:_(?P<species>sapiens))?",
+            {"pattern": "(Homo)", "group": "species"},
+        ]:
+            with self.subTest(config=config), self.assertRaisesRegex(ValueError, "group"):
+                kfspecies.parse_species_label("Homo", config)

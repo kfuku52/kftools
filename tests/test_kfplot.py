@@ -145,3 +145,28 @@ def test_annotation_two_point_fit_has_no_residual_degrees_of_freedom():
     ax = kfplot.ols_annotations([0, 2], [0, 1], method="ols", stats=["rsquared", "slope_p"])
     assert "R2 = 1.00" in ax.texts[0].get_text()
     assert "P = NaN" in ax.texts[0].get_text()
+
+
+def test_density_correlation_is_invariant_to_scale():
+    ax = kfplot.density_scatter([1e160, 2e160, 3e160], [3, 2, 1], cbar=False)
+    assert "r=-1.00" in ax.get_title()
+
+
+def test_histogram_limits_and_bins_use_observed_categories():
+    data = pd.DataFrame({"g": pd.Categorical(["A", "B", None], categories=["A", "B", "unused"]), "v": [1, 2, 1e10]})
+    assert kfplot.hist_boxplot("v", "g", data).get_xlim() == (1, 2)
+    assert kfplot.hist_boxplot("v", "g", data, xlim=[0, 3], bins=[-1, 4]).get_xlim() == (0, 3)
+    with pytest.raises(ValueError, match="within the histogram bins"):
+        kfplot.hist_boxplot("v", "g", data, bins=[0, 1])
+
+
+def test_stacked_category_can_also_be_a_numeric_component():
+    data = pd.DataFrame({"v": [2, 2, 3]})
+    ax = kfplot.stacked_barplot("v", ["v"], data, None, None)
+    assert [bar.get_height() for bar in ax.patches] == [2, 3]
+
+
+def test_density_rejects_duplicate_predictors_instead_of_plotting_the_second_as_y():
+    frame = pd.DataFrame([[1, 2, 3], [2, 4, 1]], columns=["x", "x", "y"])
+    with pytest.raises(ValueError, match="duplicate column names"):
+        kfplot.density_scatter("x", "y", frame)
