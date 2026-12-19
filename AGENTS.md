@@ -49,7 +49,7 @@ Use the matching skill in `.agents/skills/` for the work in scope.
 
 # Working in kftools
 
-- Start with [README.md](README.md) for the public module map, then
+- Use [README.md](README.md) for the public module map and
   [docs/development.md](docs/development.md) for setup and check selection.
   This is a Python library with no installed CLI. Public entry points are
   `kftools/kf*.py`; shared tree, table, and regression helpers are private
@@ -79,6 +79,5 @@ Use the matching skill in `.agents/skills/` for the work in scope.
   removes build artifacts and coverage. Keep example outputs in a temporary
   directory. Do not initialize/update the user's NCBI database for routine
   verification; taxonomy tests use fakes and real annotation may download data.
-- Finish by reviewing the diff and reporting changed behavior/files, commands
-  and results, and skipped checks with reasons. For push, use the existing
-  `prepare-github-push` skill; the version source is `kftools/__init__.py`.
+- Check public behavior through the affected callers. The push version source
+  is `kftools/__init__.py`.
