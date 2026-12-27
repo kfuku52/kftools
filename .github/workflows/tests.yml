@@ -41,16 +41,25 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install test dependencies
+        id: install
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e '.[test]'
       - name: Run compatibility tests
         run: make test
-      - name: Build, test the installed wheel, and audit runtime dependencies
+      - name: Install packaging and audit tools
+        id: tools
+        if: ${{ !cancelled() && matrix.python-version == '3.12' && steps.install.outcome == 'success' }}
+        run: python -m pip install -e '.[release]'
+      - name: Build and check distributions
         if: matrix.python-version == '3.12'
-        run: |
-          python -m pip install -e '.[release]'
-          make build wheel-smoke audit
+        run: make build
+      - name: Smoke-test the installed wheel
+        if: matrix.python-version == '3.12'
+        run: make wheel-smoke
+      - name: Audit runtime dependencies
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: make audit
 
   minimum-dependencies:
     runs-on: ubuntu-latest

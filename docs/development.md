@@ -152,11 +152,14 @@ the type check, detecting accidental regressions to `Any`.
 
 ## CI and caches
 
-CI has six jobs: latest quality checks on 3.14, compatibility tests on
-3.10–3.13, and minimum dependencies on 3.10. Packaging, installed-wheel smoke
-testing, and a strict dependency audit share the 3.12 compatibility job. Triggers
-are pushes to `master`/`main`, pull requests targeting those branches, Monday
-03:23 UTC runs, and manual dispatch. Superseded runs are cancelled.
+CI runs the latest quality checks on 3.14, compatibility tests on 3.10–3.13,
+and minimum dependency tests on 3.10. The 3.12 job reports the build, installed
+wheel smoke test, and strict dependency audit as separate steps. Once the audit
+tools are installed, the audit runs even if a test or build fails, unless the
+run is cancelled. An audit failure fails the job.
+
+Pushes to `master`/`main`, pull requests targeting those branches, the Monday
+03:23 UTC schedule, and manual dispatch trigger CI. Superseded runs are cancelled.
 
 The shared [Python action](../.github/actions/python/action.yml) caches pip
 downloads and built wheels by OS, architecture, CPython major/minor, and
