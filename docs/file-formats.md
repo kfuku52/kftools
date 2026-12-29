@@ -4,6 +4,11 @@ File-reading APIs accept text paths or `pathlib.Path`, not open file handles.
 Tree APIs also accept Newick strings unless stated otherwise; see
 [tree input semantics](data-semantics.md#trees-labels-and-mutation).
 
+Pass a path ending in `.gz` to read gzip-compressed UTF-8 text directly.
+This works for Newick, FASTA, TSV, Notung and other logs, and dating-method
+files. You can mix plain and compressed files in one call. IQ-TREE ModelFinder
+checkpoints always require gzip, regardless of the filename.
+
 ## OU node tables
 
 `kfog.ou2table(regime_file, leaf_file, input_tree_file)` requires **three existing
@@ -52,10 +57,11 @@ populated only when exactly one sister exists. Non-shift rows have empty sister
 tuples and NaN comparison metrics. `num_child_shift` counts immediate shifted
 children for internal nodes and is NaN for leaves.
 
-This self-contained example creates temporary input files and checks a shift
-from regime 0 to 1:
+This example reads a compressed tree and two plain TSV files, then checks a
+shift from regime 0 to 1.
 
 ```python
+import gzip
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -65,10 +71,10 @@ from kftools.kfog import ou2table
 
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
-    tree_file = directory / "tree.nwk"
+    tree_file = directory / "tree.nwk.gz"
     regime_file = directory / "regimes.tsv"
     leaf_file = directory / "means.tsv"
-    tree_file.write_text("(A:1,B:1)Root;", encoding="utf-8")
+    tree_file.write_bytes(gzip.compress(b"(A:1,B:1)Root;"))
     regime_file.write_text("node_name\tregime\nRoot\t0\nA\t1\n", encoding="utf-8")
     leaf_file.write_text(
         "node_name\tparam\tregime\tleaf\troot\nRoot\tmu\t0\t1\t1\nA\tmu\t1\t3\t1\n",
@@ -105,12 +111,12 @@ When both `alpha` and `sigma2` are present, it adds
 `gamma_<trait> = sigma2_<trait> / (2 * alpha_<trait>)`, requiring finite numeric
 values and non-zero alpha. `num_regime` is **maximum regime ID plus one**, or
 zero when all IDs are missing; it is not a count of distinct IDs for sparse
-numbering. This reader uses pandas' normal missing-value inference, unlike the
-identifier-preserving reader in `ou2table`.
+numbering. This reader uses pandas' normal compression and missing-value
+inference. `ou2table` preserves text identifiers.
 
 ## FASTA
 
-`kfog.get_aln_stats` reads plain-text FASTA. All sequences must have the same
+`kfog.get_aln_stats` reads FASTA. All sequences must have the same
 gapped length. It returns `num_site`, `num_seq`, `len_max`, and `len_min`; only
 `-` is excluded when counting ungapped lengths. `num_site` counts alignment
 columns (including gaps), `num_seq` counts FASTA records, and `len_min`/`len_max`
@@ -118,7 +124,7 @@ are the smallest/largest ungapped character counts, not necessarily codon counts
 An empty file returns zeros.
 It counts characters rather than validating a nucleotide alphabet.
 
-`kfseq.alignment2nuc_freqs` reads one named sequence from plain-text FASTA. A
+`kfseq.alignment2nuc_freqs` reads one named sequence from FASTA. A
 name may match the entire header or its first whitespace-separated identifier;
 multiple matching headers are rejected. F3X4 requires at least one complete
 codon, length divisible by three, and A/T/C/G only (case-insensitive). Gaps,
@@ -137,7 +143,7 @@ or `.iqtree` report, and simply gzipping those reports does not convert their
 contents to the expected format. Absent keys are omitted from the result. For
 checkpoint generation, see the [IQ-TREE command reference](https://iqtree.github.io/doc/Command-Reference#automatic-model-selection).
 
-The remaining log readers accept plain text:
+The remaining readers accept plain text and gzip files.
 
 | Function | Recognized content / output |
 | --- | --- |

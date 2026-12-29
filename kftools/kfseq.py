@@ -5,6 +5,7 @@ from fractions import Fraction
 import numpy as np
 from ete4 import PhyloTree
 
+from . import _text
 from ._typing import PathInput
 from ._validation import coerce_path_argument
 
@@ -177,7 +178,7 @@ def _read_target_fasta_sequence(alignment_file, leaf_name):
     seq_chunks: list[str] = []
     in_target = found_target = False
     try:
-        with open(alignment_file, encoding="utf-8") as f:
+        with _text.open_text(alignment_file, plain_encoding="utf-8") as f:
             for line in f:
                 if line.startswith(">"):
                     header = line[1:].strip()
@@ -188,7 +189,7 @@ def _read_target_fasta_sequence(alignment_file, leaf_name):
                         found_target = True
                 elif in_target:
                     seq_chunks.append(line.strip())
-    except (OSError, UnicodeDecodeError) as exc:
+    except _text.READ_ERRORS as exc:
         raise ValueError(f"Failed to read alignment_file: {alignment_file}") from exc
     if not found_target:
         raise ValueError(f"leaf_name '{leaf_name}' was not found in alignment_file")
@@ -211,7 +212,7 @@ def _f3x4_nucleotide_frequencies(seq, leaf_name):
 
 
 def alignment2nuc_freqs(leaf_name: str, alignment_file: PathInput, model: str) -> list[dict[str, float]]:
-    """Calculate F3X4 frequencies for one sequence in a plain-text FASTA file.
+    """Calculate F3X4 frequencies for one sequence in a plain or gzip (.gz) FASTA file.
 
     Match the full header or its first whitespace-separated identifier. The
     selected sequence must contain only A/T/C/G and complete codons; gaps and

@@ -11,6 +11,7 @@ from typing import Any
 import ete4
 import numpy as np
 
+from . import _text
 from ._tree import copy_tree
 from ._typing import TreeSource
 from ._validation import validate_boolean_flag
@@ -49,14 +50,14 @@ def _read_tree_path(tree_source, is_path):
     try:
         if not stat.S_ISREG(tree_path.stat().st_mode):
             raise ValueError(f"Tree path exists but is not a file: {tree_path}")
-        newick = tree_path.read_text()
+        newick = _text.read_text(tree_path)
     except FileNotFoundError as exc:
         if not is_path:
             return tree_source, None
         raise ValueError(f"Failed to read tree file: {tree_path}") from exc
     except IsADirectoryError as exc:
         raise ValueError(f"Tree path exists but is not a file: {tree_path}") from exc
-    except (OSError, UnicodeDecodeError) as exc:
+    except _text.READ_ERRORS as exc:
         raise ValueError(f"Failed to read tree file: {tree_path}") from exc
     if newick.strip() == "":
         raise ValueError(f"Tree file is empty: {tree_path}")
@@ -64,8 +65,9 @@ def _read_tree_path(tree_source, is_path):
 
 
 def load_phylo_tree(tree_source: TreeSource, parser: int = 1) -> ete4.PhyloTree:
-    """Load Newick or a text path using ETE parser 1 (internal names) by default.
+    """Read Newick from a string, plain file, or gzip (.gz) file.
 
+    The default ETE parser (1) treats internal labels as names.
     A supplied PhyloTree is returned unchanged, without copying or validation.
     Strings ending in ``;`` are Newick; use Path for a filename ending in ``;``.
     Unsupported input types raise TypeError; read/parse failures raise ValueError.

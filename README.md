@@ -58,6 +58,9 @@ Input validation and missing-value handling are function-specific; see
 unimplemented F1X4 operations raise `NotImplementedError`. Missing reference
 species and ambiguous taxonomy matches emit `RuntimeWarning`.
 
+Newick, FASTA, TSV, Notung, rooting, and dating files can be read directly
+from gzip paths ending in `.gz`. IQ-TREE ModelFinder checkpoints still require gzip.
+
 ## Usage and development
 
 - [Usage examples](docs/examples.md): expression, trees, species labels, ancestor lookup, sequences, statistics, and plotting.

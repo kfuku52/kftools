@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from . import _text
 from ._tables import MostRecentLookup, compute_delta, get_most_recent, prepare_most_recent_lookup
 from ._tree import copy_tree
 from ._typing import NotungRootStats, PathInput, RootStats, TreeSource
@@ -415,6 +416,7 @@ def node_gene2species(
     return result.astype(dict.fromkeys(id_columns, "Int64"))
 
 
+_TSV_READ_ERRORS = (*_text.READ_ERRORS, pd.errors.ParserError, pd.errors.EmptyDataError)
 _TSV_NUMERIC_NA_VALUES = (
     "-1.#IND",
     "1.#QNAN",
@@ -442,7 +444,7 @@ def _read_tsv(file, argument_name):
     try:
         # pandas 3.1 also applies NA recognition after converters. Keep text
         # identifiers literal and retain the established numeric NA vocabulary.
-        with open(file, encoding="utf-8") as stream:
+        with _text.open_text(file, plain_encoding="utf-8") as stream:
             columns = pd.read_csv(stream, sep="\t", nrows=0).columns
             stream.seek(0)
             numeric_na = {column: _TSV_NUMERIC_NA_VALUES for column in columns if column not in {"node_name", "param"}}
@@ -453,7 +455,7 @@ def _read_tsv(file, argument_name):
                 keep_default_na=False,
                 na_values=numeric_na,
             )
-    except (OSError, UnicodeDecodeError, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
+    except _TSV_READ_ERRORS as exc:
         raise ValueError(f"Failed to read {argument_name} as UTF-8 tab-separated text: {file}") from exc
 
 
@@ -645,8 +647,9 @@ def ou2table(regime_file: PathInput, leaf_file: PathInput, input_tree_file: Path
     Shift rows contain lossless, branch-ID-sorted sister comparisons.  The
     legacy scalar sister metrics remain populated only when exactly one sister
     exists; parent comparisons are emitted separately.
-    All arguments are paths. TSV headers require node_name/regime, plus param
-    and trait columns in leaf_file. Mu values are interpreted on the
+    Each path can point to a plain or gzip (.gz) file.
+    TSV headers require node_name/regime, plus param and trait columns in
+    leaf_file. Mu values are interpreted on the
     log2(expression + 1) scale for tau and complementarity calculations.
     """
     regime_file = coerce_path_argument(regime_file, "regime_file")
@@ -812,11 +815,11 @@ def get_misc_node_statistics(
 
 
 def get_notung_root_stats(file: PathInput) -> NotungRootStats:
-    """Parse optimal-root counts and root scores from a Notung log."""
+    """Parse optimal-root counts and root scores from a plain or gzip (.gz) Notung log."""
     file = coerce_path_argument(file, "file")
     out: NotungRootStats = {}
     try:
-        with open(file) as f:
+        with _text.open_text(file) as f:
             for line in f:
                 m_opt = NOTUNG_OPT_ROOT_RE.search(line)
                 if m_opt is not None:
@@ -830,13 +833,13 @@ def get_notung_root_stats(file: PathInput) -> NotungRootStats:
                         continue
                     out["ntg_best_root_score"] = best_score
                     out["ntg_worst_root_score"] = worst_score
-    except (OSError, UnicodeDecodeError) as exc:
+    except _text.READ_ERRORS as exc:
         raise ValueError(f"Failed to read file: {file}") from exc
     return out
 
 
 def get_notung_reconcil_stats(file: PathInput) -> dict[str, int]:
-    """Parse reconciliation event counts from a Notung log."""
+    """Parse reconciliation event counts from a plain or gzip (.gz) Notung log."""
     file = coerce_path_argument(file, "file")
     out = {}
     count_patterns = [
@@ -847,23 +850,23 @@ def get_notung_reconcil_stats(file: PathInput) -> dict[str, int]:
         ("ntg_num_polytomy", NOTUNG_POLYTOMY_RE),
     ]
     try:
-        with open(file) as f:
+        with _text.open_text(file) as f:
             for line in f:
                 for key, pattern in count_patterns:
                     m = pattern.search(line)
                     if m is not None:
                         out[key] = int(m.group(1).replace(",", ""))
-    except (OSError, UnicodeDecodeError) as exc:
+    except _text.READ_ERRORS as exc:
         raise ValueError(f"Failed to read file: {file}") from exc
     return out
 
 
 def get_root_stats(file: PathInput) -> RootStats:
-    """Parse rooting method and rho-peak counts from a rooting log."""
+    """Parse rooting method and rho-peak counts from a plain or gzip (.gz) rooting log."""
     file = coerce_path_argument(file, "file")
     out: RootStats = {}
     try:
-        with open(file) as f:
+        with _text.open_text(file) as f:
             for line in f:
                 m_pos = ROOT_POSITIONS_RE.search(line)
                 if m_pos is not None:
@@ -881,7 +884,7 @@ def get_root_stats(file: PathInput) -> RootStats:
                     if rooting_method.lower().startswith("first "):
                         rooting_method = rooting_method[6:].strip()
                     out["rooting_method"] = rooting_method
-    except (OSError, UnicodeDecodeError) as exc:
+    except _text.READ_ERRORS as exc:
         raise ValueError(f"Failed to read file: {file}") from exc
     return out
 
@@ -904,7 +907,7 @@ def _fasta_lengths(lines):
 
 
 def get_aln_stats(file: PathInput) -> dict[str, int]:
-    """Return num_site, num_seq, len_max, and len_min for plain-text FASTA.
+    """Return num_site, num_seq, len_max, and len_min for plain or gzip (.gz) FASTA.
 
     Gapped lengths must match. Only '-' is excluded from ungapped lengths;
     the sequence alphabet is not validated. An empty file returns all zeros.
@@ -912,7 +915,7 @@ def get_aln_stats(file: PathInput) -> dict[str, int]:
     file = coerce_path_argument(file, "file")
     num_site = num_seq = len_min = len_max = 0
     try:
-        with open(file, encoding="utf-8") as f:
+        with _text.open_text(file, plain_encoding="utf-8") as f:
             for aligned, ungapped in _fasta_lengths(f):
                 if not num_seq:
                     num_site, len_min = aligned, ungapped
@@ -921,7 +924,7 @@ def get_aln_stats(file: PathInput) -> dict[str, int]:
                 num_seq += 1
                 len_max = max(len_max, ungapped)
                 len_min = min(len_min, ungapped)
-    except (OSError, UnicodeDecodeError) as exc:
+    except _text.READ_ERRORS as exc:
         raise ValueError(f"Failed to read file: {file}") from exc
     return {"num_site": num_site, "num_seq": num_seq, "len_max": len_max, "len_min": len_min}
 
@@ -998,6 +1001,7 @@ def _add_regime_gamma_values(out, traits):
 def regime2tree(file: PathInput) -> dict[str, object]:
     """Return a dictionary summarizing a tab-separated OU parameter table.
 
+    pandas infers compression from the filename, including gzip (.gz).
     Required columns are param, regime, and traits; node_name is optional.
     Missing-regime rows supply global parameters. num_regime is max ID + 1,
     not the distinct-ID count; gamma is sigma2 / (2 * alpha) when available.
@@ -1006,7 +1010,7 @@ def regime2tree(file: PathInput) -> dict[str, object]:
     file = coerce_path_argument(file, "file")
     try:
         df = pd.read_csv(file, sep="\t", header=0, index_col=False, dtype={"regime": "string"})
-    except (OSError, UnicodeDecodeError, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
+    except _TSV_READ_ERRORS as exc:
         raise ValueError(f"Failed to read file as UTF-8 tab-separated text: {file}") from exc
     if df.shape[0] == 0:
         raise ValueError("regime2tree requires at least one data row")
@@ -1026,10 +1030,10 @@ def regime2tree(file: PathInput) -> dict[str, object]:
 
 
 def get_dating_method(file: PathInput) -> str:
-    """Read a dating-method file as one newline-free string."""
+    """Read a plain or gzip (.gz) dating-method file as one newline-free string."""
     file = coerce_path_argument(file, "file")
     try:
-        with open(file) as f:
+        with _text.open_text(file) as f:
             return f.read().replace("\n", "")
-    except (OSError, UnicodeDecodeError) as exc:
+    except _text.READ_ERRORS as exc:
         raise ValueError(f"Failed to read file: {file}") from exc
